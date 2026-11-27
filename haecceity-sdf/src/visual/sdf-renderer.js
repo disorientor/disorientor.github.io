@@ -1,0 +1,1875 @@
+/**
+ * WebGL2 Live SDF-VM Raymarcher + True 3D Raymarched FPS Weapons + Skybox-Routed Haecceity Suite
+ *
+ * Clean, highly legible 4-pass architecture:
+ *  Pass 0 (Skybox):   Haecceity's 51 Backgrounds + 13 Foreground Fields render into `skyFbo`
+ *                     BEHIND the 3D architecture — visible through sky, horizon, carved SUB
+ *                     portals, and subtle metallic reflections without obscuring the 3D space!
+ *  Pass 1 (3D World + 3D SDF FPS Weapon + 3D Volumetric Beams):
+ *                     Raymarches the live 128-byte SDF-VM chamber + distant horizon scapes,
+ *                     analytical depth-occluded 3D volumetric beams/wave-packets, AND true 3D
+ *                     view-space raymarched SDF FPS weapons (all 6 with distinct beveled geometry,
+ *                     real 3D lighting/AO/specular, moving pistons/jaws/gimbals/fins & Bayer dither).
+ *  Pass 2 (Optional FG Overlay): Only if user explicitly switches `fgLayer: 'overlay'` in SUITE.
+ *  Pass 3 (Tasteful Camera Finish): Subtle ~26% wet blend of clean optical/CRT Haecceity shaders
+ *                     by default (`camFxMix`), keeping spatial readability razor-sharp while still
+ *                     unlocking all 40 glitch shaders & 100% FULL mode in SUITE.
+ */
+
+import { QUAD_VERT_SRC } from '../../../haecceity/src/visual/gdshader-transpiler.js';
+import { computeCameraBasis } from '../sdf/sdf-vm.js';
+import { HaecceityVisualSuite } from './haecceity-suite.js';
+
+// Tasteful optical/CRT Haecceity glitch shader indices (chromatic, NTSC, CRT bloom, tape wow, dither, risograph)
+const TASTEFUL_GLITCH_IDS = new Set([
+  '01_chromatic_aberration',
+  '08_ntsc_composite',
+  '16_crt_phosphor_bloom',
+  '17_tape_wow_flutter',
+  '31_ordered_dither_palette',
+  '34_risograph_print_glow',
+]);
+
+const BLIT_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_tex;
+uniform float u_alpha;
+void main() {
+  vec4 c = texture(u_tex, v_uv);
+  outColor = vec4(c.rgb, c.a * u_alpha);
+}`;
+
+const MIX_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_clean;
+uniform sampler2D u_fx;
+uniform float u_mix;
+void main() {
+  vec3 a = texture(u_clean, v_uv).rgb;
+  vec3 b = texture(u_fx, v_uv).rgb;
+  outColor = vec4(mix(a, b, clamp(u_mix, 0.0, 1.0)), 1.0);
+}`;
+
+const SDF_RAYMARCH_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+out vec4 outColor;
+
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform ivec4 u_progOp[32];
+uniform vec4 u_progP[32];
+uniform ivec4 u_progOpB[32];
+uniform vec4 u_progPB[32];
+
+uniform sampler2D u_bgTex;
+uniform float u_bgMix;
+
+uniform vec3 u_camPos;
+uniform vec3 u_camFwd;
+uniform vec3 u_camRight;
+uniform vec3 u_camUp;
+uniform float u_fovScale;
+
+uniform vec3 u_sectorOrigin;
+uniform vec3 u_sectorOriginB;
+uniform int u_hasB;
+uniform float u_floorH;
+uniform float u_worldSeed;
+uniform float u_sectorPulse;
+
+uniform int u_hoverInst;
+uniform int u_writeInst;
+uniform float u_writeFlash;
+uniform int u_driftInst;
+
+uniform int u_fxInst;
+uniform int u_fxType;
+uniform float u_fxAmt;
+uniform vec3 u_fxPos;
+
+uniform int u_nopInst;
+uniform float u_nopAmt;
+
+// True 3D View-Space Raymarched FPS Weapon uniforms
+uniform int u_weaponVisible;
+uniform int u_weaponIdx;      // 1..6
+uniform float u_weaponRecoil;
+uniform float u_weaponFlash;
+uniform float u_weaponHeat;
+uniform float u_weaponSwap;   // 0=holstered, 1=raised
+uniform vec3 u_weaponBob;     // (bobX, bobY, walkAmp)
+uniform vec2 u_weaponSway;    // (swayX, swayY)
+uniform float u_weaponParam;  // 0..1 target byte / integrity for live mechanical parts
+uniform vec3 u_weaponColor;
+uniform vec3 u_weaponAccent;
+
+// True 3D Volumetric Weapon Beam / Projectile uniforms
+uniform int u_beamType;       // 0=none, 1..6 weapon beam
+uniform int u_beamAlt;        // 0=primary, 1=alt
+uniform float u_beamAge;      // 0..1 one-shot progress (or negative = sustained beam, -progress)
+uniform float u_beamIntensity;
+uniform vec3 u_beamStart;     // 3D world muzzle position
+uniform vec3 u_beamEnd;       // 3D world impact position
+
+uniform vec3 u_colBg;
+uniform vec3 u_colMain;
+uniform vec3 u_colAccent;
+
+uniform float u_kickEnv;
+uniform float u_chamberEnv;
+uniform float u_mumbleEnv;
+uniform float u_ditherAmt;
+
+const float TAU = 6.28318530718;
+const float INV_SQRT3 = 0.57735027;
+
+vec2 rot2(vec2 v, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+float hash3(vec3 p) {
+  p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float sdBox(vec3 p, vec3 b) {
+  vec3 v = abs(p) - b;
+  return length(max(v, 0.0)) + min(max(v.x, max(v.y, v.z)), 0.0);
+}
+
+float sdRoundBox(vec3 p, vec3 b, float r) {
+  return sdBox(p, b - vec3(r)) - r;
+}
+
+float sdCylZ(vec3 p, float r, float h) {
+  vec2 d = abs(vec2(length(p.xy), p.z)) - vec2(r, h);
+  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+}
+
+float sdCylY(vec3 p, float r, float h) {
+  vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);
+  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+}
+
+float sdTorusXY(vec3 p, vec2 t) {
+  vec2 q = vec2(length(p.xy) - t.x, p.z);
+  return length(q) - t.y;
+}
+
+float sdTorusXZ(vec3 p, vec2 t) {
+  vec2 q = vec2(length(p.xz) - t.x, p.y);
+  return length(q) - t.y;
+}
+
+float smin(float a, float b, float k) {
+  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// ============================================================================
+// TRUE 3D RAYMARCHED SDF FPS WEAPONS (VIEW-SPACE: +X right, +Y up, +Z forward)
+// Returns vec2(distance, partMat):
+//   1.0 = satin obsidian carbon chassis (micro panel grooves)
+//   2.0 = machined brushed titanium / tungsten alloy (reflects skybox)
+//   3.0 = warm industrial copper / brass resonant acoustic coils
+//   4.0 = weapon primary emissive energy conduit (audio + firing pulse)
+//   5.0 = white-hot crystalline / plasma core
+// ============================================================================
+vec2 opU2(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+
+vec2 mapWeaponSDF(vec3 vp) {
+  // Iconic 3/4 sculptural framing in lower-right view-space (adapts cleanly to narrow split-pane viewports!)
+  float aspect = u_resolution.x / max(1.0, u_resolution.y);
+  float wScaleX = clamp(aspect / 1.45, 0.56, 1.0);
+  float swapDrop = (1.0 - u_weaponSwap) * 0.44;
+  vec3 anchor = vec3(
+    0.31 * wScaleX + u_weaponBob.x * 0.017 + u_weaponSway.x * 0.0020,
+    -0.22 + u_weaponBob.y * 0.015 + u_weaponSway.y * 0.0018 - swapDrop - u_weaponRecoil * 0.022,
+    0.72 - u_weaponRecoil * 0.092
+  );
+  vec3 p = vp - anchor;
+
+  // True 3D recoil kick-up + inward aim cant + subtle top-deck reveal tilt
+  p.yz = rot2(p.yz, 0.075 - u_weaponRecoil * 0.24 - (1.0 - u_weaponSwap) * 0.58);
+  p.xy = rot2(p.xy, -u_weaponSway.x * 0.008 - u_weaponBob.x * 0.028);
+  p.xz = rot2(p.xz, 0.24);
+
+  vec2 res = vec2(10.0, 0.0);
+
+  if (u_weaponIdx == 1) {
+    // 01: TRANS-FORK — Sculpted acoustic harmonic emitter with copper induction neck, curved fork & levitating crystal!
+    float spread = 0.062 + u_weaponRecoil * 0.036 + u_kickEnv * 0.012;
+    // Tapered chamfered carbon grip + sculpted breech
+    vec3 bp = p - vec3(0.0, -0.026, -0.08);
+    float body = sdRoundBox(bp, vec3(0.056 - max(0.0, bp.y) * 0.35, 0.046, 0.145), 0.014);
+    float spine = sdRoundBox(p - vec3(0.0, 0.024, -0.05), vec3(0.034, 0.016, 0.125), 0.006);
+    float chassis = smin(body, spine, 0.012);
+    float vents = sdBox(vec3(abs(p.x) - 0.054, p.y + 0.014, mod(p.z + 0.06, 0.036) - 0.018), vec3(0.015, 0.018, 0.006));
+    chassis = max(chassis, -vents);
+    res = opU2(res, vec2(chassis, 1.0));
+
+    // Warm copper resonant induction rings wrapped around the neck
+    vec3 cpNeck = vec3(p.x, p.y - 0.004, mod(p.z - 0.02, 0.028) - 0.014);
+    float coils = max(sdTorusXY(cpNeck, vec2(0.044, 0.0075)), abs(p.z - 0.045) - 0.045);
+    res = opU2(res, vec2(coils, 3.0));
+
+    // Sculpted parabolic brushed-titanium tuning-fork prongs sweeping forward & slightly flared
+    float flare = smoothstep(0.04, 0.30, p.z) * 0.022;
+    vec3 pp = vec3(abs(p.x) - (spread + flare), p.y - 0.014, p.z - 0.20);
+    float tine = sdRoundBox(pp, vec3(0.015, 0.022, 0.175), 0.006);
+    float notch = sdBox(pp - vec3(0.0, 0.024, 0.04), vec3(0.028, 0.014, 0.12));
+    res = opU2(res, vec2(max(tine, -notch), 2.0));
+
+    // Glowing cyan energy bus along upper spine & inside prongs + orbital emitter halo!
+    float topBus = sdBox(p - vec3(0.0, 0.042, -0.04), vec3(0.008, 0.005, 0.105));
+    float rail = sdBox(vec3(abs(p.x) - (spread + flare - 0.014), p.y - 0.014, p.z - 0.21), vec3(0.004, 0.007, 0.155));
+    vec3 haloP = p - vec3(0.0, 0.018, 0.24);
+    haloP.xz = rot2(haloP.xz, -u_time * 1.8);
+    float halo = sdTorusXY(haloP, vec2(0.056 + u_weaponRecoil * 0.015, 0.0045));
+    res = opU2(res, vec2(min(min(topBus, rail), halo), 4.0));
+
+    // Large spinning faceted octahedron phase crystal suspended between the tines!
+    vec3 crP = p - vec3(0.0, 0.018, 0.24);
+    crP.xz = rot2(crP.xz, u_time * 3.1 + u_weaponHeat * 5.0);
+    crP.yz = rot2(crP.yz, u_time * 2.0);
+    float cryst = (abs(crP.x) + abs(crP.y) + abs(crP.z) - (0.044 + u_weaponFlash * 0.018)) * INV_SQRT3;
+    res = opU2(res, vec2(cryst, 5.0));
+  } else if (u_weaponIdx == 2) {
+    // 02: BORE-LANCE — Heavy cutaway brutalist acoustic bore cannon with glowing molten plasma core & recoil pistons!
+    float slide = u_weaponRecoil * 0.095;
+    // Chamfered armored breech housing
+    float housing = sdRoundBox(p - vec3(0.0, -0.022, -0.08), vec3(0.078, 0.062, 0.155), 0.016);
+    float shroud = sdRoundBox(p - vec3(0.0, 0.036, 0.02), vec3(0.052, 0.022, 0.175), 0.008);
+    res = opU2(res, vec2(smin(housing, shroud, 0.012), 1.0));
+
+    // Cutaway ribbed titanium rotary barrel cage recoiling along Z!
+    vec3 bp = p - vec3(0.0, 0.014, 0.20 - slide);
+    float outerTube = sdCylZ(bp, 0.052, 0.175);
+    float boreHole = sdCylZ(bp - vec3(0.0, 0.0, 0.02), 0.032, 0.19);
+    // Cut wide lateral viewing windows into the cage so the glowing core shines straight through!
+    float cageCut = sdBox(vec3(bp.x, bp.y, mod(bp.z + 0.03, 0.058) - 0.029), vec3(0.07, 0.026, 0.018));
+    float muzzleRing = sdCylZ(bp - vec3(0.0, 0.0, 0.145), 0.064 + u_weaponFlash * 0.01, 0.020);
+    float barrel = min(max(max(outerTube, -boreHole), -cageCut), max(muzzleRing, -boreHole));
+    res = opU2(res, vec2(barrel, 2.0));
+
+    // Twin warm-copper hydraulic recoil piston rods on the flanks
+    vec3 rodP = vec3(abs(p.x) - 0.066, p.y - 0.008, p.z - (0.11 - slide * 0.65));
+    float piston = sdCylZ(rodP, 0.011, 0.135);
+    float collar = sdCylZ(rodP - vec3(0.0, 0.0, 0.11), 0.017, 0.014);
+    res = opU2(res, vec2(min(piston, collar), 3.0));
+
+    // Exposed molten plasma core inside cutaway barrel + top pressure conduit
+    float core = sdCylZ(bp, 0.022 + u_weaponFlash * 0.012 + u_kickEnv * 0.004, 0.16);
+    float strip = sdBox(p - vec3(0.0, 0.060, 0.02), vec3(0.012, 0.005, 0.135));
+    res = opU2(res, vec2(core, 5.0));
+    res = opU2(res, vec2(strip, 4.0));
+  } else if (u_weaponIdx == 3) {
+    // 03: CALIPER-BEAM — Precision optical vernier caliper rig with sliding 3D jaws & spinning brass thumbwheel!
+    float jawGap = 0.044 + u_weaponParam * 0.068 + u_weaponRecoil * 0.022;
+    float base = sdRoundBox(p - vec3(0.0, -0.026, -0.08), vec3(0.058, 0.044, 0.14), 0.012);
+    float rail = sdRoundBox(p - vec3(0.0, 0.010, 0.13), vec3(0.015, 0.014, 0.21), 0.004);
+    res = opU2(res, vec2(min(base, rail), 1.0));
+
+    // Wide cantilevered titanium vernier guide bridge + sliding L-shaped precision claws!
+    float bridge = sdRoundBox(p - vec3(0.0, 0.012, 0.05), vec3(0.125, 0.016, 0.022), 0.005);
+    vec3 jp = vec3(abs(p.x) - jawGap, p.y - 0.014, p.z - 0.18);
+    float jawArm = sdRoundBox(jp, vec3(0.013, 0.024, 0.155), 0.004);
+    float jawTip = sdRoundBox(jp - vec3(-0.016, 0.0, 0.145), vec3(0.024, 0.018, 0.018), 0.004);
+    res = opU2(res, vec2(min(bridge, min(jawArm, jawTip)), 2.0));
+
+    // Spinning brass micrometer thumbwheel on the left flank
+    vec3 whP = p - vec3(-0.062, 0.012, -0.01);
+    whP.yz = rot2(whP.yz, u_weaponParam * 12.0 + u_time * (0.6 + u_weaponHeat * 8.0));
+    float wheel = sdCylY(whP.yxz, 0.026, 0.010);
+    res = opU2(res, vec2(wheel, 3.0));
+
+    // Glowing yellow telemetry rail + prism tips
+    float emBar = sdBox(p - vec3(0.0, 0.026, 0.15), vec3(0.006, 0.005, 0.18));
+    float tipGlow = sdBox(vec3(abs(p.x) - (jawGap - 0.032), p.y - 0.014, p.z - 0.325), vec3(0.006, 0.011, 0.010));
+    res = opU2(res, vec2(emBar, 4.0));
+    res = opU2(res, vec2(tipGlow, 5.0));
+  } else if (u_weaponIdx == 4) {
+    // 04: TORSION-COIL — Open magnetic yoke cradling THREE massive counter-rotating 3D torus gimbals + singularity orb!
+    float yokeBase = sdRoundBox(p - vec3(0.0, -0.095, -0.05), vec3(0.046, 0.032, 0.115), 0.011);
+    vec3 armP = vec3(abs(p.x) - 0.074, p.y + 0.014, p.z - 0.06);
+    armP.xy = rot2(armP.xy, -0.26);
+    float yokeArms = sdRoundBox(armP, vec3(0.012, 0.070, 0.028), 0.005);
+    res = opU2(res, vec2(smin(yokeBase, yokeArms, 0.014), 1.0));
+
+    // Copper induction ribs along the yoke spine
+    vec3 yRibP = vec3(p.x, p.y + 0.064, mod(p.z + 0.05, 0.032) - 0.016);
+    float yRibs = max(sdBox(yRibP, vec3(0.048, 0.008, 0.006)), abs(p.z + 0.05) - 0.095);
+    res = opU2(res, vec2(yRibs, 3.0));
+
+    // 3 Nested counter-rotating 3D torus gimbals floating boldly in front of the yoke!
+    vec3 gp = p - vec3(0.0, 0.032, 0.16);
+    float spin = u_time * (2.2 + u_weaponHeat * 12.0);
+    vec3 r1 = gp; r1.xz = rot2(r1.xz, spin); r1.yz = rot2(r1.yz, 0.58);
+    float ring1 = sdTorusXZ(r1, vec2(0.106, 0.011));
+    vec3 r2 = gp; r2.xy = rot2(r2.xy, -spin * 1.48); r2.xz = rot2(r2.xz, 0.92);
+    float ring2 = sdTorusXY(r2, vec2(0.076, 0.0095));
+    vec3 r3 = gp; r3.yz = rot2(r3.yz, spin * 2.15); r3.xy = rot2(r3.xy, 0.45);
+    float ring3 = sdTorusXZ(r3, vec2(0.050, 0.0075));
+
+    res = opU2(res, vec2(ring1, 2.0));
+    res = opU2(res, vec2(ring2, 3.0));
+    res = opU2(res, vec2(ring3, 4.0));
+
+    // Levitating pulsing singularity core
+    float orb = length(gp) - (0.028 + u_weaponFlash * 0.015 + u_kickEnv * 0.006);
+    res = opU2(res, vec2(orb, 5.0));
+  } else if (u_weaponIdx == 5) {
+    // 05: ALU-SCATTER — Staggered 2x2 quad-barrel logic pulse cannon with stepped collars & twin binary bus bars!
+    float body = sdRoundBox(p - vec3(0.0, -0.024, -0.07), vec3(0.076, 0.054, 0.15), 0.012);
+    float deck = sdRoundBox(p - vec3(0.0, 0.032, -0.04), vec3(0.062, 0.015, 0.125), 0.005);
+    res = opU2(res, vec2(min(body, deck), 1.0));
+
+    // 4 staggered cylindrical barrels with stepped cooling rings & asynchronous firing kickback!
+    for (int b = 0; b < 4; b++) {
+      float bx = ((b & 1) == 0 ? -0.036 : 0.036);
+      float by = (b < 2) ? 0.026 : -0.016;
+      float blen = 0.165 + float((b + 1) & 1) * 0.042;
+      float kick = u_weaponRecoil * (0.04 + float((b + (b >> 1)) & 1) * 0.045);
+      vec3 bp = p - vec3(bx, by, 0.16 + blen * 0.25 - kick);
+      float tube = sdCylZ(bp, 0.017, blen);
+      float bore = sdCylZ(bp - vec3(0.0, 0.0, 0.04), 0.009, blen);
+      float tipCollar = sdCylZ(bp - vec3(0.0, 0.0, blen - 0.024), 0.022, 0.014);
+      res = opU2(res, vec2(max(tube, -bore), 2.0));
+      res = opU2(res, vec2(max(tipCollar, -bore), 3.0));
+    }
+    // Dual animated binary register rails glowing along top deck!
+    float bitMask = step(0.35, sin(p.z * 62.0 - u_time * 18.0));
+    float busL = sdBox(p - vec3(-0.028, 0.050, -0.03), vec3(0.013, 0.005, 0.10));
+    float busR = sdBox(p - vec3( 0.028, 0.050, -0.03), vec3(0.013, 0.005, 0.10));
+    res = opU2(res, vec2(busL, bitMask > 0.5 ? 4.0 : 3.0));
+    res = opU2(res, vec2(busR, bitMask < 0.5 ? 5.0 : 4.0));
+  } else {
+    // 06: EXCISION-RAIL — Sleek matte-titanium twin-blade rail accelerator with glowing plasma trench & heat fins!
+    float bolt = u_weaponRecoil * 0.065 + u_weaponHeat * 0.04;
+    float chassis = sdRoundBox(p - vec3(0.0, -0.022, -0.07), vec3(0.052, 0.050, 0.165), 0.012);
+    float breech = sdRoundBox(p - vec3(0.0, 0.026, -0.03 - bolt), vec3(0.028, 0.020, 0.046), 0.006);
+    res = opU2(res, vec2(min(chassis, breech), 1.0));
+
+    // Long razor-chamfered twin accelerator blades stretching forward
+    vec3 rp = vec3(abs(p.x) - 0.034, p.y - 0.014, p.z - 0.23);
+    float rails = sdRoundBox(rp, vec3(0.012, 0.020, 0.245), 0.004);
+    res = opU2(res, vec2(rails, 2.0));
+
+    // Cantilevered heat-sink fins along upper spine — copper when cool, flaring crimson-white when charging excision!
+    vec3 fp = vec3(p.x, p.y - 0.044, mod(p.z - 0.04, 0.036) - 0.018);
+    float fins = max(sdBox(fp, vec3(0.048, 0.013, 0.0055)), abs(p.z - 0.18) - 0.155);
+    res = opU2(res, vec2(fins, u_weaponHeat > 0.20 ? 5.0 : 3.0));
+
+    // Open containment plasma filament pulsing right down the centerline between the twin rails!
+    float filament = sdBox(p - vec3(0.0, 0.014, 0.23), vec3(0.005 + u_weaponHeat * 0.007, 0.006, 0.225));
+    res = opU2(res, vec2(filament, u_weaponHeat > 0.45 ? 5.0 : 4.0));
+  }
+
+  return res;
+}
+
+vec3 calcWeaponNormal(vec3 vp) {
+  const vec2 e = vec2(0.0022, -0.0022);
+  return normalize(
+    e.xyy * mapWeaponSDF(vp + e.xyy).x +
+    e.yyx * mapWeaponSDF(vp + e.yyx).x +
+    e.yxy * mapWeaponSDF(vp + e.yxy).x +
+    e.xxx * mapWeaponSDF(vp + e.xxx).x
+  );
+}
+
+// ============================================================================
+// TRUE 3D VOLUMETRIC WEAPON BEAMS & TRAVELING ENERGY PACKETS (OCCLUDED BY 3D DEPTH)
+// ============================================================================
+vec3 evalVolumetricBeam(vec3 ro, vec3 rd, float maxT) {
+  if (u_beamType <= 0 || u_beamIntensity <= 0.01) return vec3(0.0);
+
+  vec3 a = u_beamStart;
+  vec3 b = u_beamEnd;
+  vec3 ab = b - a;
+  float abLen = max(0.05, length(ab));
+  vec3 abDir = ab / abLen;
+
+  // Analytical closest approach between camera ray (ro + rd*tr) and 3D beam segment (a + ab*tb)
+  vec3 w0 = ro - a;
+  float dotRA = dot(rd, abDir);
+  float denom = max(1e-4, 1.0 - dotRA * dotRA);
+  float tr = clamp((dotRA * dot(w0, abDir) - dot(w0, rd)) / denom, 0.05, maxT);
+  float tb = clamp((dot(w0, abDir) - dotRA * dot(w0, rd)) / denom, 0.0, abLen);
+  float u = tb / abLen;
+
+  vec3 pRay = ro + rd * tr;
+  vec3 pSeg = a + abDir * tb;
+  vec3 perp = pRay - pSeg;
+  float dist = length(perp);
+
+  // Build orthogonal basis around 3D beam axis for helical / ring effects
+  vec3 upRef = abs(abDir.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+  vec3 bX = normalize(cross(abDir, upRef));
+  vec3 bY = cross(abDir, bX);
+  float ang = atan(dot(perp, bY), dot(perp, bX));
+
+  vec3 c1 = u_weaponColor;
+  vec3 c2 = u_weaponAccent;
+  float age = abs(u_beamAge);
+  bool sustained = u_beamAge < 0.0;
+  vec3 glow = vec3(0.0);
+
+  if (u_beamType == 1) {
+    // 1:MUT — 4 traveling 3D standing-wave acoustic phase-rings flying along the 3D ray!
+    for (int k = 0; k < 4; k++) {
+      float ringU = clamp(age * 1.55 - float(k) * 0.16, 0.02, 0.98);
+      float ringRad = 0.08 + ringU * 0.34;
+      float dz = abs(u - ringU) * abLen;
+      float dr = abs(dist - ringRad);
+      float torusDist = length(vec2(dz, dr));
+      float ringGlow = exp(-torusDist * 28.0) * (1.0 - age * 0.7);
+      glow += mix(c1, c2, float(k & 1)) * ringGlow * 1.65;
+    }
+    // Delicate inner standing-wave filament
+    float waveOff = sin(u * 26.0 - u_time * 38.0) * 0.045 * sin(u * 3.14159);
+    glow += c2 * exp(-abs(dist - abs(waveOff)) * 42.0) * 0.55 * (1.0 - age);
+  } else if (u_beamType == 2) {
+    // 2:SUB — Pressurized 3D plasma bore cone + scorching thermal slug + collapsing shock-rings!
+    vec3 col = (u_beamAlt == 1) ? vec3(0.24, 0.92, 0.96) : c1;
+    float coneR = 0.03 + u * 0.24;
+    float coneShell = exp(-abs(dist - coneR) * 20.0) * 0.65;
+    float slugU = clamp(age * 2.1, 0.0, 1.0);
+    float slugTail = smoothstep(slugU - 0.32, slugU, u) * (1.0 - smoothstep(slugU, slugU + 0.05, u));
+    float core = exp(-dist * 34.0) * (0.45 + slugTail * 2.0);
+    glow += col * (coneShell + core * 1.3) + vec3(1.0) * exp(-dist * 70.0) * slugTail * 1.5;
+  } else if (u_beamType == 3) {
+    // 3:±P — Twin parallel 3D vernier caliper rails with animated sliding pulse ticks!
+    float dirSign = (u_beamAlt == 1) ? -1.0 : 1.0;
+    vec3 col = (u_beamAlt == 1) ? vec3(0.55, 0.98, 0.76) : c1;
+    float sep = mix(0.06, 0.025, u);
+    float dRail1 = length(perp - bX * sep);
+    float dRail2 = length(perp + bX * sep);
+    float rails = exp(-min(dRail1, dRail2) * 65.0);
+    float ticks = smoothstep(0.65, 0.96, sin(tb * 10.0 - u_time * 22.0 * dirSign)) * exp(-dist * 24.0);
+    glow += col * (rails * 1.3 + ticks * 1.2) + vec3(1.0) * rails * 0.5;
+  } else if (u_beamType == 4) {
+    // 4:WRP — Dual counter-rotating 3D twisting helical plasma ribbons!
+    vec3 col = (u_beamAlt == 1) ? vec3(0.58, 0.98, 0.78) : c1;
+    float rHelix = (0.04 + 0.16 * sin(u * 3.14159));
+    float ph1 = tb * 5.2 - u_time * 26.0;
+    float ph2 = -tb * 5.2 + u_time * 26.0;
+    vec3 h1 = bX * cos(ph1) * rHelix + bY * sin(ph1) * rHelix;
+    vec3 h2 = bX * cos(ph2) * rHelix + bY * sin(ph2) * rHelix;
+    float g1 = exp(-length(perp - h1) * 44.0);
+    float g2 = exp(-length(perp - h2) * 48.0);
+    glow += col * g1 * 1.5 + c2 * g2 * 1.3 + vec3(1.0) * max(g1, g2) * 0.45;
+  } else if (u_beamType == 5) {
+    // 5:XOR — Quantized jagged 3D bit-scatter streaks!
+    float cell = floor(tb * 7.0 + floor(u_time * 24.0));
+    float jx = (hash3(vec3(cell, 1.3, 4.7)) - 0.5) * 0.24 * sin(u * 3.14159);
+    float jy = (hash3(vec3(cell, 8.1, 2.9)) - 0.5) * 0.24 * sin(u * 3.14159);
+    float dJ = length(perp - bX * jx - bY * jy);
+    float dJ2 = length(perp + bX * jx * 1.4 - bY * jy * 0.8);
+    float g1 = exp(-dJ * 52.0);
+    float g2 = exp(-dJ2 * 64.0);
+    glow += c1 * g1 * 1.5 + c2 * g2 * 1.3;
+  } else if (u_beamType == 6) {
+    // 6:NULL — Escalating twin-filament containment arc (LMB drain) or phosphor repair beam (RMB)!
+    if (u_beamAlt == 1) {
+      float lattice = smoothstep(0.5, 0.95, sin(tb * 14.0 - u_time * 18.0));
+      glow += vec3(0.58, 0.98, 0.76) * (exp(-dist * 46.0) + lattice * exp(-dist * 18.0));
+    } else {
+      float prog = sustained ? age : (1.0 - age);
+      float jit = sin(tb * 16.0 + u_time * 48.0) * (0.025 + prog * 0.06) * sin(u * 3.14159);
+      float f1 = exp(-length(perp - bX * (0.022 + jit)) * (52.0 - prog * 18.0));
+      float f2 = exp(-length(perp + bX * (0.022 - jit)) * (52.0 - prog * 18.0));
+      float core = exp(-dist * (62.0 - prog * 24.0));
+      vec3 hot = mix(vec3(1.0, 0.42, 0.22), vec3(1.0, 0.14, 0.08), prog);
+      glow += hot * (f1 + f2) * (1.1 + prog * 1.2) + vec3(1.0) * core * (0.8 + prog * 1.2);
+    }
+  }
+
+  // Impact flare right at the 3D hit point!
+  float hitFlare = exp(-length(pRay - b) * 4.5) * 0.95;
+  glow += mix(c1, vec3(1.0), 0.4) * hitFlare;
+
+  return glow * u_beamIntensity;
+}
+
+// ============================================================================
+// ENDLESS HORIZON NEIGHBOR SCAPES + SEAMLESS DUAL-SECTOR 128-BYTE LIVE SDF-VM
+// ============================================================================
+vec2 mapHorizonScape(vec3 wp) {
+  const float CELL = 14.0;
+  vec2 cellId = floor((wp.xz + CELL * 0.5) / CELL);
+  vec2 curIdA = floor((u_sectorOrigin.xz + CELL * 0.5) / CELL);
+  if (length(cellId - curIdA) < 0.25) return vec2(100.0, 0.0);
+  if (u_hasB == 1) {
+    vec2 curIdB = floor((u_sectorOriginB.xz + CELL * 0.5) / CELL);
+    if (length(cellId - curIdB) < 0.25) return vec2(100.0, 0.0);
+  }
+
+  vec3 lp = vec3(wp.x - cellId.x * CELL, wp.y, wp.z - cellId.y * CELL);
+  float h1 = hash3(vec3(cellId.x * 1.31 + u_worldSeed * 0.013, cellId.y * 2.17, 7.3));
+  float h2 = hash3(vec3(cellId.y * 1.73, cellId.x * 0.91 + u_worldSeed * 0.019, 3.1));
+  int archType = int(floor(h1 * 5.0));
+
+  float d = 100.0;
+  float mat = 3.0;
+  if (archType == 0) {
+    vec3 b = abs(lp - vec3(0.0, 0.5, 0.0)) - vec3(2.2 + h2 * 0.9, 1.9 + h1 * 1.1, 2.2 + h2 * 0.9);
+    float outer = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0);
+    float bore = max(abs(lp.x) - 1.2, abs(lp.y - 0.3) - 1.3);
+    d = max(outer, -bore);
+    mat = 3.0;
+  } else if (archType == 1) {
+    vec3 tp = lp - vec3(0.0, 1.2, 0.0);
+    tp.xz = rot2(tp.xz, tp.y * (0.4 + h2 * 0.8));
+    vec2 tt = vec2(length(tp.xz) - (1.8 + h1 * 0.9), tp.y);
+    d = (length(tt) - 0.55) * 0.78;
+    mat = 10.0;
+  } else if (archType == 2) {
+    vec3 op = abs(lp - vec3(0.0, 1.5 + h2 * 0.8, 0.0));
+    float oct = (op.x + op.y + op.z - (2.2 + h1 * 1.1)) * INV_SQRT3;
+    float ring = length(vec2(length(lp.xz) - 2.6, lp.y - 0.8)) - 0.25;
+    d = min(oct, ring);
+    mat = 5.0;
+  } else if (archType == 3) {
+    vec3 gp = lp - vec3(0.0, 0.9, 0.0);
+    float bound = length(gp) - (2.3 + h2 * 0.8);
+    float f = 2.0 + h1 * 1.8;
+    float g = (abs(dot(sin(gp * f), cos(gp.zxy * f))) / f - 0.16) * 0.72;
+    d = max(bound, g);
+    mat = 7.0;
+  } else {
+    vec3 pp = vec3(abs(lp.x) - 1.4, lp.y - 1.2, abs(lp.z) - 1.4);
+    vec2 cv = abs(vec2(length(pp.xz), pp.y)) - vec2(0.55, 2.8 + h2 * 1.2);
+    d = min(max(cv.x, cv.y), 0.0) + length(max(cv, 0.0));
+    mat = 6.0;
+  }
+  return vec2(d, mat);
+}
+
+vec3 evalTapeA(vec3 wp, vec3 worldP) {
+  vec3 q = wp;
+  float scaleAcc = 1.0;
+  int domOp = 0;
+
+  float dStack[8];
+  int idStack[8];
+  int matStack[8];
+  int sp = 0;
+
+  for (int i = 0; i < 32; i++) {
+    ivec4 ins = u_progOp[i];
+    int op = ins.x & 15;
+    if (op == 0 || op == 1) continue; // shared infinite ground plane unifies sectors seamlessly!
+
+    vec4 pf = u_progP[i];
+    float a = pf.y;
+    float b = pf.z;
+    float c = pf.w;
+
+    if (op == 8) {
+      q = wp - vec3(a - 128.0, b - 128.0, c - 128.0) * 0.03125;
+      scaleAcc = 1.0;
+      domOp = 0;
+    } else if (op == 9) {
+      float ay = (a / 255.0) * TAU;
+      float ax = (b / 255.0) * TAU;
+      float az = (c / 255.0) * TAU;
+      q.xz = rot2(q.xz, ay);
+      q.yz = rot2(q.yz, ax);
+      q.xy = rot2(q.xy, az);
+    } else if (op == 10) {
+      float rate = (a - 128.0) / 56.0;
+      if (i == u_fxInst && u_fxType == 4 && u_fxAmt > 0.01) {
+        rate += sin(u_time * 26.0) * u_fxAmt * 0.65;
+      }
+      int axis = ins.z - (ins.z / 3) * 3;
+      if (axis == 0) q.xz = rot2(q.xz, rate * q.y);
+      else if (axis == 1) q.xy = rot2(q.xy, rate * q.z);
+      else q.yz = rot2(q.yz, rate * q.x);
+      scaleAcc *= (1.0 + 0.35 * abs(rate));
+      domOp = 10;
+    } else if (op == 11) {
+      int iters = 1 + (ins.y & 3);
+      float offset = 0.35 + (b / 255.0) * 1.85;
+      float sc = 1.15 + (c / 255.0) * 0.85;
+      float shift = offset * (sc - 1.0);
+      for (int k = 0; k < 4; k++) {
+        if (k >= iters) break;
+        q = abs(q);
+        if (q.x < q.y) q.xy = q.yx;
+        if (q.x < q.z) q.xz = q.zx;
+        if (q.y < q.z) q.yz = q.zy;
+        q = q * sc - vec3(shift);
+        scaleAcc *= sc;
+      }
+      domOp = 11;
+    } else if (op == 12) {
+      if (ins.y > 0) {
+        float per = 1.4 + (a / 255.0) * 6.6;
+        q.x = mod(q.x + 0.5 * per, per) - 0.5 * per;
+      }
+      if (ins.z > 0) {
+        float per = 1.4 + (b / 255.0) * 6.6;
+        q.y = mod(q.y + 0.5 * per, per) - 0.5 * per;
+      }
+      if (ins.w > 0) {
+        float per = 1.4 + (c / 255.0) * 6.6;
+        q.z = mod(q.z + 0.5 * per, per) - 0.5 * per;
+      }
+      domOp = 12;
+    } else if (op >= 1 && op <= 7) {
+      float d = 100.0;
+      if (op == 1) {
+        float h = (a - 128.0) * 0.03125;
+        d = (q.y - h) / scaleAcc;
+      } else if (op == 2) {
+        float r = 0.15 + (a / 255.0) * 2.65;
+        d = (length(q) - r) / scaleAcc;
+      } else if (op == 3) {
+        vec3 bx = vec3(0.12) + vec3(a, b, c) * (2.68 / 255.0);
+        vec3 v = abs(q) - bx;
+        d = (length(max(v, 0.0)) + min(max(v.x, max(v.y, v.z)), 0.0)) / scaleAcc;
+      } else if (op == 4) {
+        float R = 0.25 + (a / 255.0) * 2.55;
+        float r = 0.06 + (b / 255.0) * 0.78;
+        vec2 tt = vec2(length(q.xz) - R, q.y);
+        d = (length(tt) - r) / scaleAcc;
+      } else if (op == 5) {
+        float s = 0.20 + (a / 255.0) * 2.80;
+        vec3 ap = abs(q);
+        d = ((ap.x + ap.y + ap.z - s) * INV_SQRT3) / scaleAcc;
+      } else if (op == 6) {
+        float r = 0.10 + (a / 255.0) * 2.00;
+        float h = 0.20 + (b / 255.0) * 3.20;
+        vec2 v = abs(vec2(length(q.xz), q.y)) - vec2(r, h);
+        d = (min(max(v.x, v.y), 0.0) + length(max(v, 0.0))) / scaleAcc;
+      } else if (op == 7) {
+        float f = 0.8 + (a / 255.0) * 4.2;
+        float th = 0.04 + (b / 255.0) * 0.42;
+        float R = 0.6 + (c / 255.0) * 3.4;
+        vec3 qf = q * f;
+        float g = (abs(dot(sin(qf), cos(qf.zxy))) / f - th) * 0.72;
+        d = max(g, length(q) - R) / scaleAcc;
+      }
+
+      if (i == u_fxInst && u_fxAmt > 0.01) {
+        float distHit = length(worldP - u_fxPos);
+        if (u_fxType == 1) {
+          d += sin(distHit * 18.0 - (1.0 - u_fxAmt) * 22.0) * 0.075 * u_fxAmt;
+        } else if (u_fxType == 5) {
+          vec3 cell = floor(wp * 7.0 + vec3(floor(u_time * 18.0)));
+          float h = hash3(cell) - 0.5;
+          d += h * 0.22 * u_fxAmt;
+        } else if (u_fxType == 4) {
+          d += sin(wp.y * 12.0 + u_time * 24.0) * 0.06 * u_fxAmt;
+        }
+      }
+
+      if (i == u_nopInst && u_nopAmt > 0.005) {
+        float cellNoise = hash3(floor(wp * 8.5));
+        float carve = max(0.0, u_nopAmt * 1.45 - cellNoise * 0.55);
+        d += carve * 0.65;
+      }
+
+      int m = (domOp != 0) ? domOp : op;
+      if (sp < 8) {
+        dStack[sp] = d;
+        idStack[sp] = i;
+        matStack[sp] = m;
+        sp++;
+      } else if (d < dStack[7]) {
+        dStack[7] = d;
+        idStack[7] = i;
+        matStack[7] = m;
+      }
+    } else if (op == 13 && sp >= 2) {
+      float d2 = dStack[sp - 1]; int id2 = idStack[sp - 1]; int m2 = matStack[sp - 1];
+      float d1 = dStack[sp - 2];
+      sp--;
+      if (d2 < d1) {
+        dStack[sp - 1] = d2;
+        idStack[sp - 1] = id2;
+        matStack[sp - 1] = m2;
+      }
+    } else if (op == 14 && sp >= 2) {
+      float d2 = dStack[sp - 1];
+      float d1 = dStack[sp - 2];
+      sp--;
+      float k = 0.02 + (a / 255.0) * 0.48;
+      if (i == u_fxInst && u_fxType == 2 && u_fxAmt > 0.01) {
+        d2 += sin((1.0 - u_fxAmt) * 9.0) * 0.14 * u_fxAmt;
+      }
+      float h = clamp(0.5 - 0.5 * (d1 + d2) / k, 0.0, 1.0);
+      float d = mix(d1, -d2, h) + k * h * (1.0 - h);
+      dStack[sp - 1] = d;
+      if (-d2 > d1 - 0.015) {
+        idStack[sp - 1] = i;
+        matStack[sp - 1] = 14;
+      }
+    } else if (op == 15 && sp >= 2) {
+      float d2 = dStack[sp - 1]; int id2 = idStack[sp - 1]; int m2 = matStack[sp - 1];
+      float d1 = dStack[sp - 2]; int id1 = idStack[sp - 2]; int m1 = matStack[sp - 2];
+      sp--;
+      float k = 0.05 + (a / 255.0) * 1.15;
+      if (ins.z < 128) {
+        float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        float d = mix(d2, d1, h) - k * h * (1.0 - h);
+        dStack[sp - 1] = d;
+        idStack[sp - 1] = (d2 < d1) ? id2 : id1;
+        matStack[sp - 1] = (h > 0.22 && h < 0.78) ? 15 : (d2 < d1 ? m2 : m1);
+      } else if (ins.z < 192) {
+        float h = clamp(0.5 - 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        float d = mix(d2, d1, h) + k * h * (1.0 - h);
+        dStack[sp - 1] = d;
+        idStack[sp - 1] = (d2 > d1) ? id2 : id1;
+        matStack[sp - 1] = (h > 0.22 && h < 0.78) ? 15 : (d2 > d1 ? m2 : m1);
+      } else {
+        float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        float u = mix(d2, d1, h) - k * h * (1.0 - h);
+        float shell = 0.04 + (c / 255.0) * 0.22;
+        dStack[sp - 1] = abs(u) - shell;
+        idStack[sp - 1] = i;
+        matStack[sp - 1] = 15;
+      }
+    }
+  }
+
+  if (sp == 0) return vec3(100.0, -1.0, 0.0);
+
+  float bestD = dStack[0];
+  int bestId = idStack[0];
+  int bestMat = matStack[0];
+  for (int k = 1; k < 8; k++) {
+    if (k >= sp) break;
+    if (dStack[k] < bestD) {
+      bestD = dStack[k];
+      bestId = idStack[k];
+      bestMat = matStack[k];
+    }
+  }
+  return vec3(bestD, float(bestId), float(bestMat));
+}
+
+vec3 evalTapeB(vec3 wp) {
+  vec3 q = wp;
+  float scaleAcc = 1.0;
+  int domOp = 0;
+
+  float dStack[8];
+  int idStack[8];
+  int matStack[8];
+  int sp = 0;
+
+  for (int i = 0; i < 32; i++) {
+    ivec4 ins = u_progOpB[i];
+    int op = ins.x & 15;
+    if (op == 0 || op == 1) continue;
+
+    vec4 pf = u_progPB[i];
+    float a = pf.y;
+    float b = pf.z;
+    float c = pf.w;
+
+    if (op == 8) {
+      q = wp - vec3(a - 128.0, b - 128.0, c - 128.0) * 0.03125;
+      scaleAcc = 1.0;
+      domOp = 0;
+    } else if (op == 9) {
+      q.xz = rot2(q.xz, (a / 255.0) * TAU);
+      q.yz = rot2(q.yz, (b / 255.0) * TAU);
+      q.xy = rot2(q.xy, (c / 255.0) * TAU);
+    } else if (op == 10) {
+      float rate = (a - 128.0) / 56.0;
+      int axis = ins.z - (ins.z / 3) * 3;
+      if (axis == 0) q.xz = rot2(q.xz, rate * q.y);
+      else if (axis == 1) q.xy = rot2(q.xy, rate * q.z);
+      else q.yz = rot2(q.yz, rate * q.x);
+      scaleAcc *= (1.0 + 0.35 * abs(rate));
+      domOp = 10;
+    } else if (op == 11) {
+      int iters = 1 + (ins.y & 3);
+      float offset = 0.35 + (b / 255.0) * 1.85;
+      float sc = 1.15 + (c / 255.0) * 0.85;
+      float shift = offset * (sc - 1.0);
+      for (int k = 0; k < 4; k++) {
+        if (k >= iters) break;
+        q = abs(q);
+        if (q.x < q.y) q.xy = q.yx;
+        if (q.x < q.z) q.xz = q.zx;
+        if (q.y < q.z) q.yz = q.zy;
+        q = q * sc - vec3(shift);
+        scaleAcc *= sc;
+      }
+      domOp = 11;
+    } else if (op == 12) {
+      if (ins.y > 0) { float per = 1.4 + (a / 255.0) * 6.6; q.x = mod(q.x + 0.5 * per, per) - 0.5 * per; }
+      if (ins.z > 0) { float per = 1.4 + (b / 255.0) * 6.6; q.y = mod(q.y + 0.5 * per, per) - 0.5 * per; }
+      if (ins.w > 0) { float per = 1.4 + (c / 255.0) * 6.6; q.z = mod(q.z + 0.5 * per, per) - 0.5 * per; }
+      domOp = 12;
+    } else if (op >= 2 && op <= 7) {
+      float d = 100.0;
+      if (op == 2) {
+        d = (length(q) - (0.15 + (a / 255.0) * 2.65)) / scaleAcc;
+      } else if (op == 3) {
+        vec3 v = abs(q) - (vec3(0.12) + vec3(a, b, c) * (2.68 / 255.0));
+        d = (length(max(v, 0.0)) + min(max(v.x, max(v.y, v.z)), 0.0)) / scaleAcc;
+      } else if (op == 4) {
+        vec2 tt = vec2(length(q.xz) - (0.25 + (a / 255.0) * 2.55), q.y);
+        d = (length(tt) - (0.06 + (b / 255.0) * 0.78)) / scaleAcc;
+      } else if (op == 5) {
+        vec3 ap = abs(q);
+        d = ((ap.x + ap.y + ap.z - (0.20 + (a / 255.0) * 2.80)) * INV_SQRT3) / scaleAcc;
+      } else if (op == 6) {
+        vec2 v = abs(vec2(length(q.xz), q.y)) - vec2(0.10 + (a / 255.0) * 2.00, 0.20 + (b / 255.0) * 3.20);
+        d = (min(max(v.x, v.y), 0.0) + length(max(v, 0.0))) / scaleAcc;
+      } else if (op == 7) {
+        float f = 0.8 + (a / 255.0) * 4.2;
+        float th = 0.04 + (b / 255.0) * 0.42;
+        float R = 0.6 + (c / 255.0) * 3.4;
+        vec3 qf = q * f;
+        float g = (abs(dot(sin(qf), cos(qf.zxy))) / f - th) * 0.72;
+        d = max(g, length(q) - R) / scaleAcc;
+      }
+      int m = (domOp != 0) ? domOp : op;
+      if (sp < 8) { dStack[sp] = d; idStack[sp] = i; matStack[sp] = m; sp++; }
+      else if (d < dStack[7]) { dStack[7] = d; idStack[7] = i; matStack[7] = m; }
+    } else if (op == 13 && sp >= 2) {
+      float d2 = dStack[sp - 1]; int id2 = idStack[sp - 1]; int m2 = matStack[sp - 1];
+      sp--;
+      if (d2 < dStack[sp - 1]) { dStack[sp - 1] = d2; idStack[sp - 1] = id2; matStack[sp - 1] = m2; }
+    } else if (op == 14 && sp >= 2) {
+      float d2 = dStack[sp - 1]; float d1 = dStack[sp - 2]; sp--;
+      float k = 0.02 + (a / 255.0) * 0.48;
+      float h = clamp(0.5 - 0.5 * (d1 + d2) / k, 0.0, 1.0);
+      dStack[sp - 1] = mix(d1, -d2, h) + k * h * (1.0 - h);
+      if (-d2 > d1 - 0.015) { idStack[sp - 1] = i; matStack[sp - 1] = 14; }
+    } else if (op == 15 && sp >= 2) {
+      float d2 = dStack[sp - 1]; int id2 = idStack[sp - 1]; int m2 = matStack[sp - 1];
+      float d1 = dStack[sp - 2]; int id1 = idStack[sp - 2]; int m1 = matStack[sp - 2];
+      sp--;
+      float k = 0.05 + (a / 255.0) * 1.15;
+      if (ins.z < 128) {
+        float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        dStack[sp - 1] = mix(d2, d1, h) - k * h * (1.0 - h);
+        idStack[sp - 1] = (d2 < d1) ? id2 : id1;
+        matStack[sp - 1] = (h > 0.22 && h < 0.78) ? 15 : (d2 < d1 ? m2 : m1);
+      } else if (ins.z < 192) {
+        float h = clamp(0.5 - 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        dStack[sp - 1] = mix(d2, d1, h) + k * h * (1.0 - h);
+        idStack[sp - 1] = (d2 > d1) ? id2 : id1;
+        matStack[sp - 1] = (h > 0.22 && h < 0.78) ? 15 : (d2 > d1 ? m2 : m1);
+      } else {
+        float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
+        float u = mix(d2, d1, h) - k * h * (1.0 - h);
+        dStack[sp - 1] = abs(u) - (0.04 + (c / 255.0) * 0.22);
+        idStack[sp - 1] = i; matStack[sp - 1] = 15;
+      }
+    }
+  }
+
+  if (sp == 0) return vec3(100.0, -1.0, 0.0);
+  float bestD = dStack[0];
+  int bestId = idStack[0];
+  int bestMat = matStack[0];
+  for (int k = 1; k < 8; k++) {
+    if (k >= sp) break;
+    if (dStack[k] < bestD) { bestD = dStack[k]; bestId = idStack[k]; bestMat = matStack[k]; }
+  }
+  return vec3(bestD, float(bestId), float(bestMat));
+}
+
+vec3 mapSDF(vec3 worldP) {
+  // Continuous infinite architectural ground plane unifying ALL sectors seamlessly!
+  float bestD = worldP.y - u_floorH;
+  int bestId = 1;
+  int bestMat = 1;
+
+  // 1. Active Sector A (real 128-byte SDF-VM)
+  vec3 wpA = worldP - u_sectorOrigin;
+  float boundA = max(abs(wpA.x) - 6.35, abs(wpA.z) - 6.35);
+  if (boundA < 1.2) {
+    vec3 resA = evalTapeA(wpA, worldP);
+    float dA = max(resA.x, boundA);
+    if (dA < bestD) {
+      bestD = dA;
+      bestId = int(resA.y + 0.5);
+      bestMat = int(resA.z + 0.5);
+    }
+  } else {
+    bestD = min(bestD, boundA + 0.15);
+  }
+
+  // 2. Adjacent Neighbor Sector B (REAL 128-byte SDF-VM already solid across the border — zero popping!)
+  float boundB = 100.0;
+  if (u_hasB == 1) {
+    vec3 wpB = worldP - u_sectorOriginB;
+    boundB = max(abs(wpB.x) - 6.35, abs(wpB.z) - 6.35);
+    if (boundB < 1.2) {
+      vec3 resB = evalTapeB(wpB);
+      float dB = max(resB.x, boundB);
+      if (dB < bestD) {
+        bestD = dB;
+        bestId = -3;
+        bestMat = int(resB.z + 0.5);
+      }
+    } else {
+      bestD = min(bestD, boundB + 0.15);
+    }
+  }
+
+  // 3. Distant horizon silhouettes 2+ sectors away
+  if (boundA > 0.35 && boundB > 0.35) {
+    vec2 hScape = mapHorizonScape(worldP);
+    if (hScape.x < bestD) {
+      bestD = hScape.x;
+      bestId = -2;
+      bestMat = int(hScape.y);
+    }
+  }
+
+  return vec3(bestD, float(bestId), float(bestMat));
+}
+
+vec3 calcNormal(vec3 p) {
+  const vec2 e = vec2(0.0045, -0.0045);
+  return normalize(
+    e.xyy * mapSDF(p + e.xyy).x +
+    e.yyx * mapSDF(p + e.yyx).x +
+    e.yxy * mapSDF(p + e.yxy).x +
+    e.xxx * mapSDF(p + e.xxx).x
+  );
+}
+
+float calcAO(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float sca = 1.0;
+  for (int i = 1; i <= 4; i++) {
+    float h = 0.06 + 0.18 * float(i);
+    float d = mapSDF(p + n * h).x;
+    occ += (h - d) * sca;
+    sca *= 0.68;
+  }
+  return clamp(1.0 - 1.35 * occ, 0.14, 1.0);
+}
+
+float bayer4(vec2 fragCoord) {
+  ivec2 p = ivec2(fragCoord) & 3;
+  int x = p.x;
+  int y = p.y;
+  int a = ((x & 1) ^ (y & 1));
+  int b = (y & 1);
+  int c = (((x >> 1) & 1) ^ ((y >> 1) & 1));
+  int d = ((y >> 1) & 1);
+  int v = (a << 3) | (b << 2) | (c << 1) | d;
+  return (float(v) + 0.5) / 16.0;
+}
+
+float bytecodeTexture(vec3 p, int inst, int mat) {
+  if (mat == 1) {
+    // Crisp high-readability architectural floor grid + 14m sector boundary marker!
+    vec2 g1 = abs(fract(p.xz * 0.5 - 0.5) - 0.5) / max(fwidth(p.xz * 0.5), vec2(0.004));
+    float majorLine = 1.0 - clamp(min(g1.x, g1.y), 0.0, 1.0);
+    vec2 g2 = abs(fract(p.xz * 2.0 - 0.5) - 0.5) / max(fwidth(p.xz * 2.0), vec2(0.004));
+    float minorLine = (1.0 - clamp(min(g2.x, g2.y), 0.0, 1.0)) * 0.28;
+    // Highlight 14m sector threshold border cleanly on the floor
+    vec2 secDist = abs(abs(p.xz - u_sectorOrigin.xz) - vec2(7.0));
+    float border = 1.0 - smoothstep(0.0, 0.14, min(secDist.x, secDist.y));
+    return 0.12 + majorLine * 0.55 + minorLine + border * 0.75;
+  }
+  vec3 gp = p * 2.4;
+  vec3 cell = abs(fract(gp - 0.5) - 0.5) / max(fwidth(gp), vec3(0.003));
+  float wire = 1.0 - clamp(min(min(cell.x, cell.y), cell.z), 0.0, 1.0);
+  ivec3 ip = ivec3(floor(p * 3.5));
+  float bitGlow = float((ip.x ^ ip.y ^ ip.z ^ inst) & 7) / 7.0;
+  if (mat == 14) {
+    float diag = smoothstep(0.68, 0.94, abs(sin((p.x + p.y + p.z) * 12.0)));
+    return 0.24 + diag * 0.48;
+  }
+  return 0.16 + wire * 0.30 + bitGlow * 0.18;
+}
+
+void main() {
+  vec2 ndc = v_uv * 2.0 - 1.0;
+  float aspect = u_resolution.x / max(1.0, u_resolution.y);
+  vec2 uv = vec2(ndc.x * aspect, ndc.y);
+
+  vec3 ro = u_camPos;
+  vec3 rd = normalize(u_camFwd * u_fovScale + u_camRight * uv.x + u_camUp * uv.y);
+
+  float t = 0.02;
+  float maxT = 36.0;
+  vec3 hit = vec3(100.0, -1.0, 0.0);
+  bool didHit = false;
+  float stepsNorm = 0.0;
+
+  for (int i = 0; i < 88; i++) {
+    vec3 p = ro + rd * t;
+    vec3 res = mapSDF(p);
+    if (res.x < 0.005) {
+      hit = res;
+      didHit = true;
+      stepsNorm = float(i) / 88.0;
+      break;
+    }
+    t += max(0.012, res.x * 0.92);
+    if (t > maxT) break;
+  }
+
+  // TRUE 360° WORLD-ANCHORED SKYBOX ONLY: ALL Haecceity shaders (51 BG + 13 FG + 40 Glitch)
+  // live strictly on the sky dome BEHIND the 3D world — NEVER transparently blended onto 3D walls or floors!
+  vec3 voidFog = u_colBg * 1.15 + u_colMain * 0.06;
+  vec3 voidSky = mix(u_colBg * 0.65, u_colBg * 2.2 + u_colMain * 0.12, pow(1.0 - abs(rd.y), 2.2));
+  float horizLine = (1.0 - smoothstep(0.0, 0.015, abs(rd.y))) * (0.20 + u_chamberEnv * 0.20);
+  voidSky += u_colMain * horizLine;
+
+  float skyYaw = atan(rd.x, -rd.z) / TAU + 0.5;
+  float skyU = 1.0 - abs(fract(skyYaw * 2.0) * 2.0 - 1.0); // seamless mirrored 360° wrap
+  float skyV = clamp(0.5 + asin(clamp(rd.y, -1.0, 1.0)) / 3.14159265, 0.01, 0.99);
+  vec3 skyCol = texture(u_bgTex, vec2(skyU, skyV)).rgb;
+  // Ground the skybox cleanly at the horizon so shaders live purely in the sky dome!
+  float skyElevMask = smoothstep(-0.04, 0.14, rd.y);
+  vec3 gradedSky = mix(voidFog, skyCol * 0.78 + voidSky * 0.16, skyElevMask);
+  vec3 bg = mix(voidSky, gradedSky, clamp(u_bgMix, 0.0, 1.0));
+
+  vec3 col = bg;
+
+  if (didHit) {
+    vec3 p = ro + rd * t;
+    vec3 n = calcNormal(p);
+    int inst = int(hit.y + 0.5);
+    int mat = int(hit.z + 0.5);
+
+    vec3 l1 = normalize(vec3(0.55, 0.90, 0.45));
+    vec3 l2 = normalize(vec3(-0.75, 0.35, -0.55));
+    float diff1 = max(dot(n, l1), 0.0);
+    float diff2 = max(dot(n, l2), 0.0);
+    float ao = calcAO(p, n);
+    float rim = pow(clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0), 2.5);
+    float spec = pow(max(dot(reflect(-l1, n), -rd), 0.0), 22.0);
+    float pat = bytecodeTexture(p, inst, mat);
+
+    vec3 surfTint = mix(vec3(0.16, 0.19, 0.21), u_colMain, 0.52);
+    if (mat == 1) {
+      surfTint = mix(vec3(0.05, 0.07, 0.08), u_colMain * 0.42, 0.38);
+    } else if (mat == 10 || mat == 11) {
+      surfTint = mix(u_colMain, u_colAccent, 0.65);
+    } else if (mat == 14) {
+      surfTint = mix(vec3(0.08, 0.05, 0.05), u_colAccent * 0.9, 0.58);
+    } else if (mat == 4 || mat == 5) {
+      surfTint = mix(u_colMain, vec3(0.94, 0.97, 1.0), 0.42);
+    } else if (mat == 7 || mat == 15) {
+      surfTint = mix(u_colMain, vec3(0.58, 0.96, 0.72), 0.42);
+    }
+
+    float audioPulse = 1.0 + u_kickEnv * 0.35 + u_chamberEnv * 0.25;
+    vec3 lit = surfTint * (0.22 + diff1 * 0.92 + diff2 * 0.34) * ao;
+    lit += surfTint * pat * (0.28 + u_chamberEnv * 0.18);
+    lit += vec3(0.95, 0.98, 1.0) * spec * (mat == 1 ? 0.08 : 0.38) * ao;
+    lit += mix(u_colMain, u_colAccent, 0.45) * rim * (0.42 + u_kickEnv * 0.45) * audioPulse;
+    lit += u_colMain * pow(stepsNorm, 2.4) * 0.26;
+
+    if (inst == u_hoverInst && u_hoverInst >= 0) {
+      float scan = 0.5 + 0.5 * sin(gl_FragCoord.y * 1.35 - u_time * 14.0);
+      lit = mix(lit, u_weaponColor * (0.65 + 0.45 * scan) + lit * 0.5, 0.38 + rim * 0.32);
+    }
+
+    if (inst == u_driftInst && u_driftInst >= 0) {
+      float pulse = 0.5 + 0.5 * sin(u_time * 9.0);
+      lit += vec3(0.95, 0.90, 0.22) * (0.18 + 0.22 * pulse) * (0.4 + rim);
+    }
+
+    float distHit = length(p - u_fxPos);
+    if (u_fxAmt > 0.01 && (inst == u_fxInst || distHit < 2.2)) {
+      float localMask = (inst == u_fxInst) ? 1.0 : exp(-distHit * 1.4);
+      if (u_fxType == 1) {
+        float ring = 1.0 - smoothstep(0.0, 0.32, abs(distHit - (1.0 - u_fxAmt) * 2.8));
+        float holo = 0.5 + 0.5 * sin(p.y * 28.0 - u_time * 24.0);
+        lit = mix(lit, vec3(0.24, 0.96, 0.92) * (0.9 + 0.5 * holo), clamp((ring * 0.85 + localMask * 0.45) * u_fxAmt, 0.0, 0.92));
+      } else if (u_fxType == 2) {
+        float ember = exp(-distHit * 1.15);
+        float impl = 1.0 - smoothstep(0.0, 0.26, abs(distHit - u_fxAmt * 2.4));
+        vec3 molten = mix(vec3(1.0, 0.32, 0.16), vec3(1.0, 0.92, 0.55), ember * u_fxAmt);
+        lit = mix(lit, molten * 1.45, clamp((ember * 0.75 + impl * 0.9) * u_fxAmt, 0.0, 0.94));
+      } else if (u_fxType == 3) {
+        float bands = smoothstep(0.76, 0.96, abs(sin((p.x + p.y + p.z) * 11.0 - u_time * 18.0)));
+        lit = mix(lit, vec3(0.95, 0.92, 0.24) * 1.3, clamp((bands * 0.85 + 0.22) * localMask * u_fxAmt, 0.0, 0.88));
+      } else if (u_fxType == 4) {
+        float ang = atan(p.z - u_fxPos.z, p.x - u_fxPos.x);
+        float spiral = 0.5 + 0.5 * sin(ang * 5.0 + distHit * 9.0 - u_time * 20.0);
+        vec3 warpCol = mix(vec3(0.72, 0.42, 1.0), vec3(0.24, 0.88, 0.95), spiral);
+        lit = mix(lit, warpCol * 1.35, clamp((0.35 + spiral * 0.65) * localMask * u_fxAmt, 0.0, 0.9));
+      } else if (u_fxType == 5) {
+        vec3 blk = floor(p * 6.0 + vec3(floor(u_time * 16.0)));
+        float bh = hash3(blk);
+        vec3 xorCol = bh > 0.5 ? vec3(0.66, 1.0, 0.24) : vec3(1.0, 0.24, 0.78);
+        lit = mix(lit, xorCol * 1.4, clamp(step(0.32, bh) * localMask * u_fxAmt * 0.92, 0.0, 0.95));
+      }
+    }
+
+    if (inst == u_nopInst && u_nopAmt > 0.005) {
+      float edgeGlow = hash3(floor(p * 12.0));
+      vec3 burn = mix(vec3(1.0, 0.34, 0.22), vec3(1.0, 1.0, 1.0), u_nopAmt * 0.75 + edgeGlow * 0.25);
+      lit = mix(lit, burn * 1.5, clamp(0.35 + u_nopAmt * 0.65, 0.0, 0.98));
+    }
+
+    if (inst == u_writeInst && u_writeFlash > 0.01 && u_fxAmt < 0.2) {
+      vec3 flashCol = mix(vec3(1.0, 0.33, 0.22), vec3(1.0, 0.95, 0.55), u_writeFlash);
+      lit = mix(lit, flashCol * 1.25, clamp(u_writeFlash * 0.65, 0.0, 0.82));
+    }
+
+    if (inst == -2) {
+      lit = mix(lit, mix(u_colAccent, u_colMain, 0.45) * (0.48 + rim * 1.15), 0.45);
+    }
+
+    if (u_sectorPulse > 0.01 && inst >= 0) {
+      float wave = 1.0 - smoothstep(0.0, 0.45, abs(length(p.xz - u_sectorOrigin.xz) - (1.0 - u_sectorPulse) * 9.0));
+      lit += u_colAccent * wave * u_sectorPulse * 0.7;
+    }
+
+    // Solid clean atmospheric distance fog — NEVER bleeds skybox shaders transparently onto 3D walls or floors!
+    float fog = 1.0 - exp(-0.0022 * t * t);
+    col = mix(lit, voidFog, clamp(fog, 0.0, 0.96));
+  }
+
+  // Add true 3D depth-occluded volumetric weapon beam / traveling wave-packets!
+  col += evalVolumetricBeam(ro, rd, didHit ? t : maxT);
+
+  // ============================================================================
+  // TRUE 3D RAYMARCHED VIEW-SPACE FPS WEAPON PASS (LOWER-RIGHT FRUSTUM BOUND)
+  // ============================================================================
+  if (u_weaponVisible == 1 && ndc.x > -0.26 && ndc.y < 0.36) {
+    vec3 vrd = normalize(vec3(uv.x, uv.y, u_fovScale));
+    float wt = 0.16;
+    bool wHit = false;
+    float wMat = 0.0;
+    for (int i = 0; i < 54; i++) {
+      vec3 vp = vrd * wt;
+      vec2 wRes = mapWeaponSDF(vp);
+      if (wRes.x < 0.0012) {
+        wHit = true;
+        wMat = wRes.y;
+        break;
+      }
+      wt += max(0.0045, wRes.x * 0.88);
+      if (wt > 1.85) break;
+    }
+
+    if (wHit) {
+      vec3 vp = vrd * wt;
+      vec3 wn = calcWeaponNormal(vp);
+      // Crisp 3-point studio metallic + skybox reflection + muzzle flash lighting
+      vec3 wl1 = normalize(vec3(-0.55, 0.85, -0.30));
+      vec3 wl2 = normalize(vec3(0.72, 0.25, -0.58));
+      vec3 wMuz = vec3(0.26, -0.19, 1.00);
+      float wDiff1 = max(dot(wn, wl1), 0.0);
+      float wDiff2 = max(dot(wn, wl2), 0.0);
+      float wSpec = pow(max(dot(reflect(-wl1, wn), -vrd), 0.0), 38.0);
+      float wSpec2 = pow(max(dot(reflect(-wl2, wn), -vrd), 0.0), 20.0);
+      float wRim = pow(clamp(1.0 - max(dot(wn, -vrd), 0.0), 0.0, 1.0), 2.4);
+      float wFlash = u_weaponFlash / (0.12 + length(vp - wMuz) * 3.0);
+
+      // 3-tap view-space crevice AO for machined mechanical panel depth
+      float wAo = clamp(
+        1.0 - 1.75 * (max(0.0, 0.018 - mapWeaponSDF(vp + wn * 0.018).x) +
+                      max(0.0, 0.048 - mapWeaponSDF(vp + wn * 0.048).x) * 0.7 +
+                      max(0.0, 0.095 - mapWeaponSDF(vp + wn * 0.095).x) * 0.4),
+        0.22, 1.0
+      );
+
+      // Subtle machined micro panel-seam accent along view-space Z
+      float seam = smoothstep(0.92, 0.99, abs(sin(vp.z * 90.0)));
+      vec3 wCol = vec3(0.0);
+      if (wMat < 1.5) {
+        // 1.0: Satin obsidian carbon chassis
+        vec3 base = vec3(0.09, 0.11, 0.13) * (1.0 - seam * 0.28);
+        wCol = base * (0.28 + wDiff1 * 0.98 + wDiff2 * 0.36) * wAo
+             + vec3(0.62, 0.72, 0.80) * wSpec * 0.50 * wAo
+             + u_weaponColor * wRim * 0.36;
+      } else if (wMat < 2.5) {
+        // 2.0: Machined brushed titanium / tungsten alloy
+        vec3 base = mix(vec3(0.38, 0.42, 0.46), u_colMain, 0.12) * (1.0 - seam * 0.14);
+        wCol = base * (0.28 + wDiff1 * 1.12 + wDiff2 * 0.45) * wAo
+             + vec3(0.96, 0.98, 1.0) * (wSpec * 0.95 + wSpec2 * 0.35) * wAo
+             + skyCol * wRim * (0.42 * u_bgMix)
+             + u_weaponColor * wRim * 0.34;
+      } else if (wMat < 3.5) {
+        // 3.0: Warm brushed copper / brass acoustic induction hardware
+        vec3 copper = vec3(0.76, 0.44, 0.24);
+        wCol = copper * (0.26 + wDiff1 * 1.18 + wDiff2 * 0.42) * wAo
+             + vec3(1.0, 0.82, 0.62) * (wSpec * 1.10 + wSpec2 * 0.35) * wAo
+             + skyCol * wRim * (0.24 * u_bgMix);
+      } else if (wMat < 4.5) {
+        // 4.0: Weapon primary emissive energy bus with traveling wave
+        float pulse = 0.85 + 0.25 * sin(vp.z * 38.0 - u_time * 14.0);
+        wCol = u_weaponColor * pulse * (1.15 + u_weaponHeat * 0.85 + u_weaponFlash * 0.95 + u_kickEnv * 0.35);
+      } else {
+        // 5.0: White-hot incandescent crystal / plasma core
+        wCol = mix(u_weaponAccent, vec3(1.0), 0.42 + u_weaponFlash * 0.50) * (1.35 + u_weaponHeat * 1.05 + u_kickEnv * 0.3);
+      }
+
+      // Muzzle flash wash across the sculpted metal & copper
+      wCol += mix(u_weaponColor, vec3(1.0), 0.45) * wFlash * (0.42 + wDiff1 * 0.65);
+      col = wCol;
+    } else if (u_weaponFlash > 0.04) {
+      // Soft 3D volumetric muzzle flash bloom right at the barrel tip!
+      vec3 muzzleV = vec3(
+        0.26 * clamp(aspect / 1.45, 0.56, 1.0) + u_weaponBob.x * 0.017 + u_weaponSway.x * 0.0020,
+        -0.19 + u_weaponBob.y * 0.015 + u_weaponSway.y * 0.0018,
+        1.02 - u_weaponRecoil * 0.092
+      );
+      float tM = max(0.05, dot(muzzleV, vrd));
+      float dM = length(vrd * tM - muzzleV);
+      col += mix(u_weaponColor, vec3(1.0), 0.5) * exp(-dM * 15.0) * u_weaponFlash * 1.3;
+    }
+  }
+
+  float vig = 1.0 - dot(ndc * 0.44, ndc * 0.44);
+  col *= clamp(vig, 0.44, 1.0);
+
+  if (u_ditherAmt > 0.01) {
+    float b = bayer4(gl_FragCoord.xy) - 0.5;
+    float levels = mix(22.0, 9.0, u_ditherAmt);
+    vec3 quant = floor(col * levels + b * 0.85 + 0.5) / levels;
+    col = mix(col, quant, clamp(u_ditherAmt, 0.0, 1.0));
+  }
+
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export class SdfHaecceityRenderer {
+  constructor(canvas, { onManifestReady } = {}) {
+    this.canvas = canvas;
+    this.gl = canvas.getContext('webgl2', {
+      antialias: false,
+      alpha: false,
+      powerPreference: 'high-performance',
+    }) || canvas.getContext('webgl2');
+
+    this.startTime = performance.now();
+    this.lastRenderMs = this.startTime;
+    this.frameCount = 0;
+    this.fbos = {};
+    this.tastefulGlitchIndices = [0];
+
+    // 100% Skybox-Routed Visual Suite by default — ZERO over-camera shaders unless explicitly enabled in SUITE!
+    // bgMode: 'scene' | 'void' | number (0..50)
+    // fgMode: 'scene' | 'off' | string (13 FG fields)
+    // fgLayer: 'skybox' (default — strictly behind 3D world!) | 'overlay'
+    // glitchMode: 'scene' | 'clean' | number (0..39)
+    // glitchLayer: 'skybox' (default — runs on skybox dome ONLY!) | 'cam-subtle' | 'cam-full' | 'off'
+    this.visualCfg = {
+      bgMode: 'scene',
+      fgMode: 'scene',
+      fgLayer: 'skybox',
+      glitchMode: 'scene',
+      glitchLayer: 'skybox',
+      paletteOverride: null,
+    };
+
+    this.ditherAmount = 0.28;
+    this.progOpInt32 = new Int32Array(128);
+    this.progTargetF = new Float32Array(128);
+    this.progCurF = new Float32Array(128);
+    this.progVelF = new Float32Array(128);
+    this.tapeInitialized = false;
+
+    // Neighbor Sector B live 128-byte SDF-VM arrays for seamless zero-pop world walking!
+    this.progOpBInt32 = new Int32Array(128);
+    this.progPBF = new Float32Array(128);
+    this.hasNeighborB = false;
+    this.sectorOriginB = [0, 0, -14];
+    this.floorH = -1.5625;
+
+    this.state = {
+      x: 0.5,
+      y: 0.5,
+      kickEnv: 0,
+      peakKick: 0,
+      peakIdm: 0,
+      peakUnstable: 0,
+      peakMumble: 0,
+      peakMaster: 0,
+      chamberEnv: 0,
+      mumbleActive: false,
+      mumbleSpeaking: false,
+      mumbleText: '',
+      mumbleVowel: 0,
+      mumbleEnv: 0,
+      scope: [],
+      visual: null,
+      palette: null,
+      hoverInst: -1,
+      writeInst: -1,
+      writeFlash: 0,
+      driftInst: -1,
+      fxInst: -1,
+      fxType: 0,
+      fxAmt: 0,
+      fxPos: [0, 0, 0],
+      nopInst: -1,
+      nopAmt: 0,
+      sectorOrigin: [0, 0, 0],
+      worldSeed: 1,
+      sectorPulse: 0,
+      weapon: {
+        visible: true,
+        idx: 1,
+        recoil: 0,
+        flash: 0,
+        heat: 0,
+        swap: 1,
+        bob: [0, 0, 0],
+        sway: [0, 0],
+        param: 0.5,
+        color: [0.23, 0.85, 0.91],
+        accent: [0.59, 0.97, 0.75],
+      },
+      beam: {
+        type: 0,
+        alt: 0,
+        age: 0,
+        intensity: 0,
+        start: [0, 0, 0],
+        end: [0, 0, -1],
+      },
+    };
+
+    if (this.gl) {
+      this.canvas.dataset.glStatus = 'init';
+      this.initCore();
+      this.suite = new HaecceityVisualSuite(this.gl, this.quadVao, this.blackTex, (m) => {
+        if (m?.glitches) {
+          const found = [];
+          m.glitches.forEach((g, idx) => {
+            if (TASTEFUL_GLITCH_IDS.has(g.id)) found.push(idx);
+          });
+          if (found.length) this.tastefulGlitchIndices = found;
+        }
+        if (onManifestReady) onManifestReady(m);
+      });
+    } else {
+      this.canvas.dataset.glStatus = 'no-webgl2';
+      console.error('SdfHaecceityRenderer: WebGL2 context unavailable');
+    }
+  }
+
+  get manifest() {
+    return this.suite?.manifest || null;
+  }
+
+  initCore() {
+    const gl = this.gl;
+    this.quadVao = gl.createVertexArray();
+    gl.bindVertexArray(this.quadVao);
+    const qb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    this.sdfProg = this.compileRaw(QUAD_VERT_SRC, SDF_RAYMARCH_FRAG_SRC, { a_pos: 0 }, 'sdf');
+    this.blitProg = this.compileRaw(QUAD_VERT_SRC, BLIT_FRAG_SRC, { a_pos: 0 }, 'blit');
+    this.mixProg = this.compileRaw(QUAD_VERT_SRC, MIX_FRAG_SRC, { a_pos: 0 }, 'mix');
+    this.canvas.dataset.glStatus = (this.sdfProg && this.blitProg && this.mixProg) ? 'ok' : 'compile-error';
+
+    this.blackTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.blackTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  }
+
+  compileRaw(vertSrc, fragSrc, attribMap = { a_pos: 0 }, label = 'shader') {
+    const gl = this.gl;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, vertSrc);
+    gl.compileShader(vs);
+    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(vs);
+      console.error(`VS compile error (${label}):`, log);
+      this.canvas.dataset.glError = `VS(${label}): ${log}`;
+      return null;
+    }
+
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, fragSrc);
+    gl.compileShader(fs);
+    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(fs);
+      console.error(`FS compile error (${label}):`, log);
+      this.canvas.dataset.glError = `FS(${label}): ${log}`;
+      return null;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    for (const [name, loc] of Object.entries(attribMap)) {
+      gl.bindAttribLocation(prog, loc, name);
+    }
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      console.error(`Link error (${label}):`, log);
+      this.canvas.dataset.glError = `LINK(${label}): ${log}`;
+      return null;
+    }
+    return { prog, uniforms: new Map() };
+  }
+
+  createFbo(name, w, h, { nearest = false } = {}) {
+    const gl = this.gl;
+    const prev = this.fbos[name];
+    if (prev && prev.w === w && prev.h === h && prev.nearest === nearest) return prev;
+    if (prev) {
+      gl.deleteFramebuffer(prev.fbo);
+      gl.deleteTexture(prev.tex);
+    }
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const filt = nearest ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const obj = { fbo, tex, w, h, nearest };
+    this.fbos[name] = obj;
+    return obj;
+  }
+
+  uLoc(entry, name) {
+    if (!entry.uniforms.has(name)) {
+      entry.uniforms.set(name, this.gl.getUniformLocation(entry.prog, name));
+    }
+    return entry.uniforms.get(name);
+  }
+
+  setUniform(entry, name, val) {
+    const gl = this.gl;
+    const loc = this.uLoc(entry, name);
+    if (loc === null) return;
+    if (typeof val === 'number') gl.uniform1f(loc, val);
+    else if (val.length === 2) gl.uniform2f(loc, val[0], val[1]);
+    else if (val.length === 3) gl.uniform3f(loc, val[0], val[1], val[2]);
+    else if (val.length === 4) gl.uniform4f(loc, val[0], val[1], val[2], val[3]);
+  }
+
+  setInt(entry, name, val) {
+    const loc = this.uLoc(entry, name);
+    if (loc !== null) this.gl.uniform1i(loc, val | 0);
+  }
+
+  bindTex(entry, name, unit, tex) {
+    const gl = this.gl;
+    const loc = this.uLoc(entry, name);
+    if (loc === null) return;
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex || this.blackTex);
+    gl.uniform1i(loc, unit);
+  }
+
+  drawQuad(entry, targetFbo, w, h) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo ? targetFbo.fbo : null);
+    gl.viewport(0, 0, w, h);
+    gl.disable(gl.BLEND);
+    gl.useProgram(entry.prog);
+    gl.bindVertexArray(this.quadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  setTape(tape, { snap = false } = {}) {
+    for (let i = 0; i < 32; i++) {
+      const off = i * 4;
+      const prevOp = this.progOpInt32[off] & 15;
+      const nextOp = tape[off] & 15;
+      for (let s = 0; s < 4; s++) {
+        const v = tape[off + s];
+        this.progOpInt32[off + s] = v;
+        this.progTargetF[off + s] = v;
+        if (!this.tapeInitialized || snap || (s > 0 && prevOp !== nextOp)) {
+          this.progCurF[off + s] = v;
+          this.progVelF[off + s] = 0;
+        }
+      }
+    }
+    this.tapeInitialized = true;
+    if ((tape[4] & 15) === 1) {
+      this.floorH = (tape[5] - 128) * 0.03125;
+    }
+  }
+
+  /**
+   * Bind the REAL adjacent 14m neighbor sector's 128-byte SDF-VM tape for seamless dual-sector rendering!
+   */
+  setNeighborSector(tape, origin) {
+    if (!tape || !origin) {
+      this.hasNeighborB = false;
+      return;
+    }
+    for (let i = 0; i < 128; i++) {
+      this.progOpBInt32[i] = tape[i];
+      this.progPBF[i] = tape[i];
+    }
+    this.sectorOriginB = [...origin];
+    this.hasNeighborB = true;
+  }
+
+  setWeaponRenderState(weaponState, beamState) {
+    if (weaponState) Object.assign(this.state.weapon, weaponState);
+    if (beamState) Object.assign(this.state.beam, beamState);
+  }
+
+  triggerWeaponReaction({ inst, weaponIdx, hitPos }) {
+    this.state.fxInst = inst;
+    this.state.fxType = weaponIdx;
+    this.state.fxAmt = 1.0;
+    if (hitPos) this.state.fxPos = [...hitPos];
+  }
+
+  setNopDissolve(inst, amt) {
+    this.state.nopInst = inst;
+    this.state.nopAmt = clamp(amt, 0, 1);
+  }
+
+  setSector(origin, worldSeed, pulse = 0) {
+    this.state.sectorOrigin = [...origin];
+    this.state.worldSeed = worldSeed;
+    if (pulse > 0) this.state.sectorPulse = pulse;
+  }
+
+  setVisual(visual, x, y) {
+    this.state.visual = visual;
+    this.state.x = x;
+    this.state.y = y;
+    this.state.palette = this.visualCfg.paletteOverride || visual?.palette || null;
+  }
+
+  setVisualConfig(patch) {
+    Object.assign(this.visualCfg, patch);
+    if (patch.paletteOverride !== undefined) {
+      this.state.palette = this.visualCfg.paletteOverride || this.state.visual?.palette || null;
+    }
+  }
+
+  resetSimulations() {
+    this.suite?.resetSimulations();
+  }
+
+  setHighlights({ hoverInst, writeInst, writeFlash, driftInst }) {
+    if (typeof hoverInst === 'number') this.state.hoverInst = hoverInst;
+    if (typeof writeInst === 'number') this.state.writeInst = writeInst;
+    if (typeof writeFlash === 'number') this.state.writeFlash = writeFlash;
+    if (typeof driftInst === 'number') this.state.driftInst = driftInst;
+  }
+
+  updateHaecceityTelemetry(t) {
+    this.state.kickEnv = t.kickEnv ?? 0;
+    this.state.peakKick = t.peakKick ?? 0;
+    this.state.peakIdm = t.peakIdm ?? 0;
+    this.state.peakUnstable = t.peakUnstable ?? 0;
+    this.state.peakMumble = 0;
+    this.state.peakMaster = t.peakMaster ?? 0;
+    // MumbleSpeak disabled completely in haecceity-sdf (no speech text flash or sky head)
+    this.state.mumbleActive = false;
+    this.state.mumbleSpeaking = false;
+    this.state.mumbleText = '';
+    this.state.mumbleVowel = 0;
+    this.state.mumbleEnv = 0;
+    this.state.scope = t.scope || [];
+    this.suite?.onTelemetry({ ...t, mumbleActive: false, mumbleSpeaking: false, mumbleText: '', mumbleEnv: 0 });
+  }
+
+  updateChamberTelemetry(t) {
+    this.state.chamberEnv = clamp((t.rmsEnv ?? 0) * 1.8, 0, 1.4);
+  }
+
+  stepSpringTape(dt) {
+    const stiffness = 175.0;
+    const damping = 16.5;
+    for (let i = 0; i < 32; i++) {
+      const off = i * 4;
+      this.progCurF[off] = this.progTargetF[off];
+      for (let s = 1; s < 4; s++) {
+        const idx = off + s;
+        const diff = this.progTargetF[idx] - this.progCurF[idx];
+        if (Math.abs(diff) < 0.05 && Math.abs(this.progVelF[idx]) < 0.05) {
+          this.progCurF[idx] = this.progTargetF[idx];
+          this.progVelF[idx] = 0;
+          continue;
+        }
+        const acc = diff * stiffness - this.progVelF[idx] * damping;
+        this.progVelF[idx] += acc * dt;
+        this.progCurF[idx] = clamp(this.progCurF[idx] + this.progVelF[idx] * dt, 0, 255);
+      }
+    }
+  }
+
+  render(cam) {
+    if (!this.gl || !this.sdfProg) return;
+    const gl = this.gl;
+    const s = this.state;
+    const v = s.visual;
+    const cfg = this.visualCfg;
+
+    const nowMs = performance.now();
+    const dt = clamp((nowMs - this.lastRenderMs) / 1000.0, 0.004, 0.05);
+    this.lastRenderMs = nowMs;
+
+    this.stepSpringTape(dt);
+
+    const vw = Math.max(320, this.canvas.clientWidth || window.innerWidth);
+    const vh = Math.max(200, this.canvas.clientHeight || window.innerHeight);
+    const aspect = vw / vh;
+    const lowW = clamp(Math.round(vw * 0.50), 400, 640);
+    const lowH = clamp(Math.round(lowW / aspect), 230, 400);
+
+    const camFxActive = cfg.glitchMode !== 'clean' && (cfg.glitchLayer === 'cam-subtle' || cfg.glitchLayer === 'cam-full');
+    const skyGlitchActive = cfg.glitchMode !== 'clean' && cfg.glitchLayer === 'skybox';
+    const fgOverCam = cfg.fgLayer === 'overlay' && cfg.fgMode !== 'off';
+    const usePostPass = camFxActive || fgOverCam;
+    const outW = usePostPass ? clamp(Math.round(vw * 0.84), 480, 1200) : lowW;
+    const outH = usePostPass ? clamp(Math.round(outW / aspect), 270, 720) : lowH;
+    if (this.canvas.width !== outW || this.canvas.height !== outH) {
+      this.canvas.width = outW;
+      this.canvas.height = outH;
+    }
+
+    const t = (nowMs - this.startTime) / 1000.0;
+    s.kickEnv *= 0.92;
+    s.writeFlash *= 0.89;
+    s.fxAmt = Math.max(0, s.fxAmt - dt * 1.45);
+    s.sectorPulse = Math.max(0, s.sectorPulse - dt * 1.15);
+    this.frameCount++;
+
+    // =========================================================================
+    // PASS 0: 100% SKYBOX SUITE (51 BG + 13 FG + 40 GLITCH ALL ON SKY DOME!)
+    // ZERO shaders over the camera by default — 3D world & weapons stay 100% sharp!
+    // =========================================================================
+    let skyTex = this.blackTex;
+    let skyMix = 0.0;
+    if (this.suite?.ready && (cfg.bgMode !== 'void' || (cfg.fgLayer === 'skybox' && cfg.fgMode !== 'off'))) {
+      const skyFbo = this.createFbo('skyFbo', lowW, lowH, { nearest: false });
+      let drewSky = false;
+
+      if (cfg.bgMode !== 'void') {
+        const bgIdx = typeof cfg.bgMode === 'number' ? cfg.bgMode : (v?.backgroundIndex ?? 0);
+        const bgTex = this.suite.renderBackground(bgIdx, s, lowW, lowH, t, this.frameCount);
+        if (bgTex) {
+          this.suite.blitTo(bgTex, skyFbo, lowW, lowH, 1.0, false);
+          drewSky = true;
+        }
+      }
+      if (!drewSky) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, skyFbo.fbo);
+        gl.viewport(0, 0, lowW, lowH);
+        const palBg = (s.palette || v?.palette)?.a || [0.02, 0.03, 0.04];
+        gl.clearColor(palBg[0], palBg[1], palBg[2], 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+
+      if (cfg.fgLayer === 'skybox' && cfg.fgMode !== 'off') {
+        const fgName = cfg.fgMode === 'scene' ? v?.foregroundFields?.[0] : cfg.fgMode;
+        if (fgName) {
+          this.suite.renderForegroundField(fgName, skyFbo, s, lowW, lowH, t, this.frameCount, 0.72);
+          drewSky = true;
+        }
+      }
+
+      // Run Haecceity's 40 Glitch Shaders cleanly ON THE SKYBOX DOME (never covering the 3D camera!)
+      if (drewSky && skyGlitchActive) {
+        const skyGlB = this.createFbo('skyGlB', lowW, lowH, { nearest: false });
+        const skyGlPrev = this.createFbo('skyGlPrev', lowW, lowH, { nearest: false });
+        const glIdx = typeof cfg.glitchMode === 'number'
+          ? cfg.glitchMode
+          : (v?.glitchIndices?.[0] ?? this.tastefulGlitchIndices[0]);
+        const glOut = this.suite.runGlitchPass(
+          [{ index: glIdx, weight: 0.62 }],
+          skyFbo, skyGlB, skyGlPrev, s, lowW, lowH, t
+        );
+        if (glOut !== skyFbo) {
+          this.suite.blitTo(glOut.tex, skyFbo, lowW, lowH, 1.0, false);
+        }
+        this.suite.blitTo(skyFbo.tex, skyGlPrev, lowW, lowH, 1.0, false);
+      }
+
+      if (drewSky) {
+        skyTex = skyFbo.tex;
+        skyMix = 0.92;
+      }
+    }
+
+    // =========================================================================
+    // PASS 1: DUAL-SECTOR 3D SDF-VM WORLD + 3D VOLUMETRIC BEAMS + 3D FPS WEAPONS
+    // =========================================================================
+    const sdfFbo = this.createFbo('sdfLow', lowW, lowH, { nearest: true });
+    const basis = computeCameraBasis(cam);
+    const pal = s.palette || v?.palette || {
+      a: [0.02, 0.03, 0.04],
+      b: [0.28, 0.85, 0.92],
+      accent: [0.95, 0.92, 0.20],
+    };
+
+    gl.useProgram(this.sdfProg.prog);
+    const opLoc = this.uLoc(this.sdfProg, 'u_progOp');
+    if (opLoc) gl.uniform4iv(opLoc, this.progOpInt32);
+    const pLoc = this.uLoc(this.sdfProg, 'u_progP');
+    if (pLoc) gl.uniform4fv(pLoc, this.progCurF);
+    const opBLoc = this.uLoc(this.sdfProg, 'u_progOpB');
+    if (opBLoc) gl.uniform4iv(opBLoc, this.progOpBInt32);
+    const pBLoc = this.uLoc(this.sdfProg, 'u_progPB');
+    if (pBLoc) gl.uniform4fv(pBLoc, this.progPBF);
+
+    this.bindTex(this.sdfProg, 'u_bgTex', 0, skyTex);
+    this.setUniform(this.sdfProg, 'u_bgMix', skyMix);
+
+    this.setUniform(this.sdfProg, 'u_resolution', [lowW, lowH]);
+    this.setUniform(this.sdfProg, 'u_time', t);
+    this.setUniform(this.sdfProg, 'u_camPos', basis.ro);
+    this.setUniform(this.sdfProg, 'u_camFwd', basis.forward);
+    this.setUniform(this.sdfProg, 'u_camRight', basis.right);
+    this.setUniform(this.sdfProg, 'u_camUp', basis.up);
+    this.setUniform(this.sdfProg, 'u_fovScale', basis.fovScale);
+    this.setUniform(this.sdfProg, 'u_sectorOrigin', s.sectorOrigin);
+    this.setUniform(this.sdfProg, 'u_sectorOriginB', this.sectorOriginB);
+    this.setInt(this.sdfProg, 'u_hasB', this.hasNeighborB ? 1 : 0);
+    this.setUniform(this.sdfProg, 'u_floorH', this.floorH);
+    this.setUniform(this.sdfProg, 'u_worldSeed', s.worldSeed);
+    this.setUniform(this.sdfProg, 'u_sectorPulse', s.sectorPulse);
+
+    this.setInt(this.sdfProg, 'u_hoverInst', s.hoverInst);
+    this.setInt(this.sdfProg, 'u_writeInst', s.writeInst);
+    this.setUniform(this.sdfProg, 'u_writeFlash', s.writeFlash);
+    this.setInt(this.sdfProg, 'u_driftInst', s.driftInst);
+
+    this.setInt(this.sdfProg, 'u_fxInst', s.fxInst);
+    this.setInt(this.sdfProg, 'u_fxType', s.fxType);
+    this.setUniform(this.sdfProg, 'u_fxAmt', s.fxAmt);
+    this.setUniform(this.sdfProg, 'u_fxPos', s.fxPos);
+
+    this.setInt(this.sdfProg, 'u_nopInst', s.nopInst);
+    this.setUniform(this.sdfProg, 'u_nopAmt', s.nopAmt);
+
+    // Bind True 3D View-Space FPS Weapon uniforms
+    const wp = s.weapon;
+    this.setInt(this.sdfProg, 'u_weaponVisible', wp.visible ? 1 : 0);
+    this.setInt(this.sdfProg, 'u_weaponIdx', wp.idx);
+    this.setUniform(this.sdfProg, 'u_weaponRecoil', wp.recoil);
+    this.setUniform(this.sdfProg, 'u_weaponFlash', wp.flash);
+    this.setUniform(this.sdfProg, 'u_weaponHeat', wp.heat);
+    this.setUniform(this.sdfProg, 'u_weaponSwap', wp.swap);
+    this.setUniform(this.sdfProg, 'u_weaponBob', wp.bob);
+    this.setUniform(this.sdfProg, 'u_weaponSway', wp.sway);
+    this.setUniform(this.sdfProg, 'u_weaponParam', wp.param);
+    this.setUniform(this.sdfProg, 'u_weaponColor', wp.color);
+    this.setUniform(this.sdfProg, 'u_weaponAccent', wp.accent);
+
+    // Bind True 3D Volumetric Weapon Beam uniforms
+    const bm = s.beam;
+    this.setInt(this.sdfProg, 'u_beamType', bm.type);
+    this.setInt(this.sdfProg, 'u_beamAlt', bm.alt);
+    this.setUniform(this.sdfProg, 'u_beamAge', bm.age);
+    this.setUniform(this.sdfProg, 'u_beamIntensity', bm.intensity);
+    this.setUniform(this.sdfProg, 'u_beamStart', bm.start);
+    this.setUniform(this.sdfProg, 'u_beamEnd', bm.end);
+
+    this.setUniform(this.sdfProg, 'u_colBg', pal.a);
+    this.setUniform(this.sdfProg, 'u_colMain', pal.b);
+    this.setUniform(this.sdfProg, 'u_colAccent', pal.accent);
+
+    this.setUniform(this.sdfProg, 'u_kickEnv', s.kickEnv);
+    this.setUniform(this.sdfProg, 'u_chamberEnv', s.chamberEnv);
+    this.setUniform(this.sdfProg, 'u_mumbleEnv', s.mumbleEnv);
+    this.setUniform(this.sdfProg, 'u_ditherAmt', this.ditherAmount);
+
+    this.drawQuad(this.sdfProg, sdfFbo, lowW, lowH);
+
+    if (!usePostPass || !this.suite?.ready) {
+      gl.useProgram(this.blitProg.prog);
+      this.bindTex(this.blitProg, 'u_tex', 0, sdfFbo.tex);
+      this.setUniform(this.blitProg, 'u_alpha', 1.0);
+      this.drawQuad(this.blitProg, null, outW, outH);
+      return;
+    }
+
+    // =========================================================================
+    // PASS 2 & 3: OPTIONAL FOREGROUND OVERLAY + TASTEFUL OVER-CAMERA POST-FX
+    // =========================================================================
+    const cleanFbo = this.createFbo('cleanFbo', outW, outH, { nearest: false });
+    const postA = this.createFbo('postA', outW, outH, { nearest: false });
+    const postB = this.createFbo('postB', outW, outH, { nearest: false });
+    const prevPost = this.createFbo('prevPost', outW, outH, { nearest: false });
+
+    gl.useProgram(this.blitProg.prog);
+    this.bindTex(this.blitProg, 'u_tex', 0, sdfFbo.tex);
+    this.setUniform(this.blitProg, 'u_alpha', 1.0);
+    this.drawQuad(this.blitProg, cleanFbo, outW, outH);
+
+    if (fgOverCam) {
+      const fgName = cfg.fgMode === 'scene' ? v?.foregroundFields?.[0] : cfg.fgMode;
+      if (fgName) {
+        this.suite.renderForegroundField(fgName, cleanFbo, s, outW, outH, t, this.frameCount, 0.36);
+      }
+    }
+
+    if (!camFxActive) {
+      gl.useProgram(this.blitProg.prog);
+      this.bindTex(this.blitProg, 'u_tex', 0, cleanFbo.tex);
+      this.setUniform(this.blitProg, 'u_alpha', 1.0);
+      this.drawQuad(this.blitProg, null, outW, outH);
+      return;
+    }
+
+    gl.useProgram(this.blitProg.prog);
+    this.bindTex(this.blitProg, 'u_tex', 0, cleanFbo.tex);
+    this.setUniform(this.blitProg, 'u_alpha', 1.0);
+    this.drawQuad(this.blitProg, postA, outW, outH);
+
+    const glitchList = [];
+    if (typeof cfg.glitchMode === 'number') {
+      glitchList.push({ index: cfg.glitchMode, weight: cfg.glitchLayer === 'cam-full' ? 0.85 : 0.35 });
+    } else if (cfg.glitchMode === 'scene' && v?.glitchIndices?.length) {
+      glitchList.push({ index: v.glitchIndices[0], weight: 0.42 });
+    } else {
+      const pickIdx = this.tastefulGlitchIndices[
+        Math.abs((v?.glitchIndices?.[0] ?? 0)) % this.tastefulGlitchIndices.length
+      ];
+      glitchList.push({ index: pickIdx, weight: 0.30 });
+    }
+
+    const fxOut = this.suite.runGlitchPass(glitchList, postA, postB, prevPost, s, outW, outH, t);
+
+    // Only runs when user explicitly switches GLITCH LAYER to CAM SUBTLE (18%) or CAM FULL (85%)!
+    const wetBlend = cfg.glitchLayer === 'cam-full' ? 0.85 : 0.18;
+    gl.useProgram(this.mixProg.prog);
+    this.bindTex(this.mixProg, 'u_clean', 0, cleanFbo.tex);
+    this.bindTex(this.mixProg, 'u_fx', 1, fxOut.tex);
+    this.setUniform(this.mixProg, 'u_mix', wetBlend);
+    this.drawQuad(this.mixProg, prevPost, outW, outH);
+
+    gl.useProgram(this.blitProg.prog);
+    this.bindTex(this.blitProg, 'u_tex', 0, prevPost.tex);
+    this.setUniform(this.blitProg, 'u_alpha', 1.0);
+    this.drawQuad(this.blitProg, null, outW, outH);
+  }
+}

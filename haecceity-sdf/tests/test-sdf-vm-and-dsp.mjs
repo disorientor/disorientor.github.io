@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+import { createScene } from '../../haecceity/src/xy-allocator.js';
+import { textToPhonemes } from '../../haecceity/src/audio/mumble.js';
+import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpiler.js';
+import {
+  CHAMBER_PRESETS,
+  GENRE_BIN_PROJECTS,
+  OP,
+  SECTOR_SIZE,
+  TAPE_BYTES,
+  applyAudioErosion,
+  applyPatchTool,
+  blendHaecceityFrames,
+  computeCameraBasis,
+  coupleTapeToHaecceityFrame,
+  createSceneWithOverrides,
+  evaluateSDF,
+  evaluateWorldSDF,
+  generateArchetypeChamber,
+  generateSafeChamber,
+  pickSurfaceAtNdc,
+  probeAcousticChamber,
+  scrubInstructionParam,
+  sectorHash16,
+  stepCoreWarDrift,
+  stepFpsPlayer,
+  tapeToPhonemes,
+} from '../src/sdf/sdf-vm.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const sdfRoot = path.resolve(__dirname, '..');
+const haecceityRoot = path.resolve(sdfRoot, '../haecceity');
+
+console.log('1. Testing SDF-VM presets, camera +Y orientation, and CPU raycasting...');
+for (const preset of CHAMBER_PRESETS) {
+  assert.equal(preset.tape.length, TAPE_BYTES);
+  const basis = computeCameraBasis(preset.camera);
+  assert.ok(basis.up[1] > 0.5, `Camera +Y must be strictly up for ${preset.id}, got up.y=${basis.up[1]}`);
+
+  const centerHit = pickSurfaceAtNdc(preset.tape, preset.camera, 0, 0, 16 / 9);
+  assert.ok(centerHit.hit, `Preset ${preset.id} must have visible geometry at center`);
+  assert.ok(centerHit.inst >= 0 && centerHit.inst < 32, `Valid hit instruction for ${preset.id}`);
+
+  // Floor at bottom of viewport (ndcY = -0.82) must be hit right-side up
+  const floorHit = pickSurfaceAtNdc(preset.tape, preset.camera, 0, -0.82, 16 / 9);
+  assert.ok(floorHit.hit, `Preset ${preset.id} must hit geometry/floor at bottom of screen`);
+
+  const chamber = probeAcousticChamber(preset.tape, preset.camera);
+  assert.equal(chamber.rays.length, 8);
+  const hits = chamber.rays.filter((r) => r.hit).length;
+  assert.ok(hits >= 4, `Preset ${preset.id} acoustic chamber should reflect >=4 rays, got ${hits}`);
+  // Also verify First-Person (FPS) camera +Y up, hit visibility, acoustic rays, and wall collision
+  const fpsCam = { mode: 'fps', pos: [...preset.fps.pos], velY: 0, yaw: preset.fps.yaw, pitch: preset.fps.pitch };
+  const fpsBasis = computeCameraBasis(fpsCam);
+  assert.ok(fpsBasis.up[1] > 0.5, `FPS camera +Y must be strictly up for ${preset.id}, got up.y=${fpsBasis.up[1]}`);
+  const fpsCenter = pickSurfaceAtNdc(preset.tape, fpsCam, 0, 0, 16 / 9);
+  assert.ok(fpsCenter.hit, `FPS preset ${preset.id} must see geometry straight ahead`);
+  const fpsChamber = probeAcousticChamber(preset.tape, fpsCam);
+  assert.ok(fpsChamber.rays.filter((r) => r.hit).length >= 4, `FPS preset ${preset.id} must reflect >=4 rays`);
+  for (let s = 0; s < 20; s++) stepFpsPlayer(preset.tape, fpsCam, { fwd: 1, strafe: 0 }, 1 / 60);
+  assert.ok(fpsCam.pos.every(Number.isFinite), `FPS collision step must stay finite for ${preset.id}`);
+}
+console.log(`   PASS: All ${CHAMBER_PRESETS.length} presets right-side up, hittable, and acoustically active in Orbit & FPS modes.`);
+
+console.log('2. Testing random 128-byte fuzz safety (closed ISA never produces NaN)...');
+const fuzzTape = new Uint8Array(TAPE_BYTES);
+for (let trial = 0; trial < 200; trial++) {
+  for (let b = 0; b < TAPE_BYTES; b++) fuzzTape[b] = (trial * 73 + b * 197 + (b ^ trial)) & 0xff;
+  const res = evaluateSDF(fuzzTape, (trial % 5) - 2, ((trial >> 2) % 5) - 2, ((trial >> 4) % 5) - 2);
+  assert.ok(Number.isFinite(res.d), `Non-finite SDF distance on random tape trial ${trial}`);
+}
+for (let s = 0; s < 20; s++) {
+  const gen = generateSafeChamber((s * 0x1337) & 0xffff);
+  assert.equal(gen.length, TAPE_BYTES);
+  const ch = probeAcousticChamber(gen, CHAMBER_PRESETS[0].camera);
+  assert.ok(ch.rays.every((r) => Number.isFinite(r.delayMs) && r.delayMs >= 2.0 && r.delayMs <= 135.0));
+}
+console.log('   PASS: 200 arbitrary byte tapes + 20 generated chambers all finite and crash-free.');
+
+console.log('3. Testing live patching, scrubbing, audio erosion, Core War drift, and Haecceity coupling...');
+const tape = new Uint8Array(CHAMBER_PRESETS[0].tape);
+const cam = { ...CHAMBER_PRESETS[0].camera, target: [...CHAMBER_PRESETS[0].camera.target] };
+const chBefore = probeAcousticChamber(tape, cam);
+const scene = createScene(0xdead);
+const coupledBefore = coupleTapeToHaecceityFrame(scene, tape, cam, chBefore);
+
+// Stretch the main concrete box (inst 3) and confirm acoustic delay modes actually shift!
+scrubInstructionParam(tape, 3, 1, 45);
+scrubInstructionParam(tape, 3, 3, 45);
+const chAfterStretch = probeAcousticChamber(tape, cam);
+const modesBefore = chBefore.rays.map((r) => r.delayMs.toFixed(2)).join(',');
+const modesAfter = chAfterStretch.rays.map((r) => r.delayMs.toFixed(2)).join(',');
+assert.notEqual(modesBefore, modesAfter, 'Stretching SDF chamber must shift acoustic ray delay lengths');
+
+// Test patch tools, alt-fire, floor & structural-join protection, localized 2:SUB boring, audio erosion & drift
+assert.equal(applyPatchTool(tape, 1, 'nop').blocked, true, 'Floor anchor must be protected from accidental NOP');
+assert.equal(applyPatchTool(tape, 4, 'nop').blocked, true, 'Primary FLOOR+CHAMBER UNION join must be protected from NOP');
+const boreRes = applyPatchTool(tape, 3, 'carve', { hitPos: [1.5, 0.2, 1.5], sectorOrigin: [0, 0, 0] });
+assert.equal(tape[4 * 4] & 0x0f, OP.UNION, 'Shooting main chamber with 2:SUB must NEVER flip primary FLOOR+CHAMBER UNION into SUB');
+assert.ok(boreRes.summary.includes('BORED APERTURE'), `Expected localized porthole bore, got: ${boreRes.summary}`);
+const archwayRes = applyPatchTool(tape, 7, 'carve', { hitPos: [-1.2, 0.0, 1.2], sectorOrigin: [0, 0, 0] });
+assert.ok(archwayRes.summary.includes('BORED APERTURE'), `Shooting built-in SUB archway must bore localized porthole, got: ${archwayRes.summary}`);
+const sealedRes = applyPatchTool(tape, boreRes.inst, 'carve', { alt: true });
+assert.ok(sealedRes.summary.includes('SEALED'), `Expected 2:SUB alt-fire to seal porthole, got: ${sealedRes.summary}`);
+applyPatchTool(tape, archwayRes.inst, 'carve', { alt: true });
+applyPatchTool(tape, 13, 'mutate');
+applyPatchTool(tape, 13, 'mutate', { alt: true });
+applyPatchTool(tape, 13, 'carve');
+applyPatchTool(tape, 13, 'carve', { alt: true });
+applyPatchTool(tape, 13, 'warp');
+applyPatchTool(tape, 13, 'warp', { alt: true });
+applyPatchTool(tape, 13, 'xor');
+assert.notEqual(tape[13 * 4] & 0x0f, OP.NOP, '5:XOR must never delete an active primitive into NOP');
+const erodeRes = applyAudioErosion(tape, 4, 0.72, 0.95);
+assert.equal(tape[4 * 4] & 0x0f, OP.UNION, 'Audio erosion must NEVER turn primary FLOOR+CHAMBER UNION into SUB');
+assert.ok(erodeRes && erodeRes.inst >= 2, 'Audio erosion must mutate a valid instruction');
+const driftRes = stepCoreWarDrift(tape, 4);
+assert.ok(driftRes && driftRes.inst >= 2, 'Core War drift must advance cleanly');
+
+// Verify walking through space dramatically shifts Haecceity frame & autonomous MumbleSpeak phonemes
+const walkCamA = { mode: 'fps', pos: [-3.5, -0.68, -2.5], yaw: 0.2, pitch: 0.1 };
+const walkCamB = { mode: 'fps', pos: [4.2, -0.68, 4.8], yaw: 1.4, pitch: -0.2 };
+const fWalkA = coupleTapeToHaecceityFrame(scene, tape, walkCamA, probeAcousticChamber(tape, walkCamA));
+const fWalkB = coupleTapeToHaecceityFrame(scene, tape, walkCamB, probeAcousticChamber(tape, walkCamB));
+assert.ok(fWalkA.frame.bpm !== fWalkB.frame.bpm || fWalkA.frame.unstableDsp.fbDelayLMs !== fWalkB.frame.unstableDsp.fbDelayLMs,
+  'Walking across 3D space must audibly shift BPM and delay/filter parameters');
+const autoPh = tapeToPhonemes(tape, scene.seed16);
+assert.ok(autoPh.length >= 4, 'Autonomous bytecode MumbleSpeak must produce phonemes without user text');
+
+// Verify editing objects around you directly and strongly changes live sound parameters!
+const editTape = new Uint8Array(CHAMBER_PRESETS[0].tape);
+const editCam = { mode: 'fps', pos: [0, -0.68, 3.8], yaw: 0, pitch: 0.2 };
+const beforeEdit = coupleTapeToHaecceityFrame(scene, editTape, editCam, probeAcousticChamber(editTape, editCam));
+applyPatchTool(editTape, 13, 'mutate');
+applyPatchTool(editTape, 3, 'carve', { hitPos: [1.5, 0.2, 1.5], sectorOrigin: [0, 0, 0] });
+applyPatchTool(editTape, 17, 'warp');
+const afterEdit = coupleTapeToHaecceityFrame(scene, editTape, editCam, probeAcousticChamber(editTape, editCam), null, {
+  weaponMod: { mutShift: 1, subOpen: 0.52, warpBias: 0.48 },
+});
+assert.notEqual(beforeEdit.frame.kitIndex, afterEdit.frame.kitIndex, 'Mutating 3D objects must immediately change Haecceity Drumkit');
+assert.ok(beforeEdit.x !== afterEdit.x || beforeEdit.y !== afterEdit.y, 'Mutating 3D objects must move Haecceity XY coordinates');
+assert.notEqual(beforeEdit.frame.idm.model, afterEdit.frame.idm.model, 'Warping 3D objects must shift Haecceity IDM model');
+
+// Verify seamless dual-sector world SDF + smooth frame crossfade across 14m boundaries
+const secBTape = generateArchetypeChamber(sectorHash16(0x4242, 0, -1), 1);
+const hitA = evaluateWorldSDF(editTape, [0, 0, 0], secBTape, [0, 0, -SECTOR_SIZE], 0, 0.2, 0);
+const hitB = evaluateWorldSDF(editTape, [0, 0, 0], secBTape, [0, 0, -SECTOR_SIZE], 0, 0.2, -SECTOR_SIZE);
+assert.ok(Number.isFinite(hitA.d) && Number.isFinite(hitB.d), 'Dual-sector world SDF must evaluate both A and B cleanly');
+const blendedMid = blendHaecceityFrames(beforeEdit.frame, afterEdit.frame, 0.5);
+assert.ok(Number.isFinite(blendedMid.bpm) && Number.isFinite(blendedMid.unstableDsp.droneBaseHz), 'Frame blend must smoothly interpolate BPM & pitch');
+
+// Verify Haecceity Web's real 8x16 drumPattern & kickPattern pass through intact & MumbleSpeak is disabled!
+const beatScene = createSceneWithOverrides(0xdead, { archetype: 0 });
+const beatCheck = coupleTapeToHaecceityFrame(beatScene, editTape, editCam, probeAcousticChamber(editTape, editCam));
+assert.equal(beatCheck.frame.drumPattern.length, 8, 'drumPattern must have 8 drum rows from Haecceity Web');
+assert.ok(Array.isArray(beatCheck.frame.drumPattern[0]) && beatCheck.frame.drumPattern[0].length === 16, 'Each drumPattern row must be a 16-step array');
+const drumHitsBefore = beatCheck.frame.drumPattern.flat().filter((v) => v > 0.05).length;
+const kickHitsBefore = beatCheck.frame.kickPattern.filter((v) => v > 0).length;
+assert.ok(drumHitsBefore >= 8, `Expected >=8 active Haecceity drum hits across 8x16 grid, got ${drumHitsBefore}`);
+assert.ok(kickHitsBefore >= 1, `Expected active Haecceity kick hits, got ${kickHitsBefore}`);
+assert.equal(beatCheck.frame.mumble.active, false, 'MumbleSpeak must be disabled in haecceity-sdf');
+
+// Verify zero on-screen menus/text chrome in index.html, hud-overlay.js, and fps-weapons.js
+const hudSrc = fs.readFileSync(path.join(sdfRoot, 'src/visual/hud-overlay.js'), 'utf8');
+const wpnSrc = fs.readFileSync(path.join(sdfRoot, 'src/visual/fps-weapons.js'), 'utf8');
+assert.ok(!hudSrc.includes('fillText') && !wpnSrc.includes('fillText'), 'HUD and weapons must render zero text on screen');
+
+// Verify infinite generative soundscape sectors across arbitrary coordinates & all 6 archetypes
+for (let arch = 0; arch < 6; arch++) {
+  const sHash = sectorHash16(0x4242, arch - 3, arch * 2 - 5);
+  const sTape = generateArchetypeChamber(sHash, arch);
+  const origin = [(arch - 3) * SECTOR_SIZE, 0, (arch * 2 - 5) * SECTOR_SIZE];
+  const sCam = { mode: 'fps', pos: [origin[0], -0.68, origin[2] + 3.8], yaw: 0, pitch: 0.18 };
+  const sCh = probeAcousticChamber(sTape, sCam, origin);
+  assert.ok(sCh.rays.filter((r) => r.hit).length >= 4, `Generated archetype ${arch} scape must be acoustically active`);
+}
+
+// Verify minimal chrome in index.html: only haecceity//sdf top-right reroll + mobile-only touch controls (no drawers/menus/mumble)
+const htmlSrc = fs.readFileSync(path.join(sdfRoot, 'index.html'), 'utf8');
+assert.ok(htmlSrc.includes('id="haecceity-btn"') && htmlSrc.includes('id="mobile-controls"') && !htmlSrc.includes('<select') && !htmlSrc.includes('mumble'),
+  'index.html must keep only haecceity//sdf button + mobile-only touch controls, with zero menus or mumble chrome');
+console.log('   PASS: 8x16 drums, direct Haecceity coupling, minimal UI + mobile controls, and MumbleSpeak removal verified.');
+
+console.log('4. Testing chained AudioWorklet DSP (haecceity-processor -> sdf-chamber-processor)...');
+function loadWorklet(filePath) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  let Registered = null;
+  const messages = [];
+  const sandbox = {
+    sampleRate: 48000,
+    Float32Array,
+    Int32Array,
+    Uint8Array,
+    Math,
+    Number,
+    Array,
+    Object,
+    AudioWorkletProcessor: class {
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (m) => messages.push(m),
+        };
+      }
+    },
+    registerProcessor: (_name, cls) => { Registered = cls; },
+  };
+  vm.runInNewContext(src, sandbox);
+  assert.ok(Registered, `Failed to register worklet from ${filePath}`);
+  return { Processor: Registered, messages };
+}
+
+const haec = loadWorklet(path.join(haecceityRoot, 'src/audio/haecceity-worklet.js'));
+const chmb = loadWorklet(path.join(sdfRoot, 'src/audio/sdf-chamber-worklet.js'));
+
+const hProc = new haec.Processor();
+const cProc = new chmb.Processor();
+
+const hOutL = new Float32Array(128);
+const hOutR = new Float32Array(128);
+const cOutL = new Float32Array(128);
+const cOutR = new Float32Array(128);
+
+const testTape = new Uint8Array(CHAMBER_PRESETS[1].tape);
+const testChamber = probeAcousticChamber(testTape, CHAMBER_PRESETS[1].camera);
+const testCoupled = coupleTapeToHaecceityFrame(scene, testTape, CHAMBER_PRESETS[1].camera, testChamber);
+
+hProc.handleMessage({ type: 'scene', seed16: scene.seed16 });
+hProc.handleMessage({ type: 'mixParam', key: 'kickGain', value: 0.78 });
+hProc.handleMessage({ type: 'mixParam', key: 'drumGain', value: 0.90 });
+hProc.handleMessage({ type: 'mixParam', key: 'mumbleGain', value: 0.0 });
+hProc.handleMessage({ type: 'xyFrame', frame: testCoupled.frame });
+hProc.handleMessage({ type: 'transport', playing: true, bpm: testCoupled.frame.bpm });
+
+cProc.handleMessage({ type: 'tape', bytes: testTape, baseHz: 65, pulse: 0.9 });
+cProc.handleMessage({ type: 'chamberRays', rays: testChamber.rays });
+cProc.handleMessage({ type: 'erodeConfig', enabled: true, threshold: 0.16 });
+cProc.handleMessage({ type: 'mixParam', key: 'chamberGain', value: 0.85 });
+cProc.handleMessage({ type: 'mixParam', key: 'tapeGain', value: 0.65 });
+cProc.handleMessage({ type: 'transport', playing: true, bpm: testCoupled.frame.bpm });
+
+let maxFinalPeak = 0;
+for (let b = 0; b < 600; b++) {
+  if (b % 80 === 10) {
+    // Fire all 6 weapons + excision boom (1..7) including alt-fire!
+    cProc.handleMessage({ type: 'weaponFire', weapon: 1 + ((b / 80) | 0) % 7, param: (b * 17) & 0xff, alt: (b & 16) !== 0 });
+  }
+  if (b % 45 === 20) {
+    // Surface-matched acoustic footsteps into the FDN
+    cProc.handleMessage({ type: 'footstep', mat: 1 + ((b / 45) | 0) % 7, side: (b & 1) ? 1 : -1, sprint: b > 300 });
+  }
+  if (b === 120) cProc.handleMessage({ type: 'weaponBeam', mode: 3, progress: 0.5, param: 160 });
+  if (b === 150) cProc.handleMessage({ type: 'worldSculpt', cutoffNorm: 0.85, resonance: 0.42, crush: 0.35, combHz: 240, combMix: 0.28, morphWash: 0.45 });
+  if (b === 165) cProc.handleMessage({ type: 'sectorBridge', amount: 0.62 });
+  if (b === 180) cProc.handleMessage({ type: 'weaponBeam', mode: 6, progress: 0.8, param: 140 });
+  if (b === 240) cProc.handleMessage({ type: 'weaponBeam', mode: 0 });
+  assert.equal(hProc.process([], [[hOutL, hOutR]]), true);
+  assert.equal(cProc.process([[hOutL, hOutR]], [[cOutL, cOutR]]), true);
+  for (let i = 0; i < 128; i++) {
+    assert.ok(Number.isFinite(cOutL[i]) && Number.isFinite(cOutR[i]), `Non-finite chained output at ${b}:${i}`);
+    assert.ok(Math.abs(cOutL[i]) <= 1.0001 && Math.abs(cOutR[i]) <= 1.0001, `Chained limiter exceeded at ${b}:${i}`);
+    maxFinalPeak = Math.max(maxFinalPeak, Math.abs(cOutL[i]), Math.abs(cOutR[i]));
+  }
+}
+
+const haecTels = haec.messages.filter((m) => m.type === 'telemetry');
+const chamberTels = chmb.messages.filter((m) => m.type === 'chamberTelemetry');
+const audioWrites = chmb.messages.filter((m) => m.type === 'audioWrite');
+assert.ok(haecTels.some((t) => t.peakDrum > 0.15), 'Expected loud, crisp Haecceity drums in direct output');
+assert.ok(haecTels.some((t) => t.peakKick > 0.15), 'Expected loud, punchy Haecceity kicks in direct output');
+assert.ok(haecTels.every((t) => t.peakMumble === 0), 'MumbleSpeak output must be strictly 0');
+assert.ok(maxFinalPeak > 0.08, `Expected active parallel chamber return, got ${maxFinalPeak}`);
+assert.ok(chamberTels.some((t) => t.peakChamber > 0.05), 'Expected audible parallel FDN room reflections');
+assert.ok(audioWrites.length >= 1, `Expected closed-loop audioWrite trigger under high resonance, got ${audioWrites.length}`);
+console.log(`   PASS: Direct Haecceity drums & kicks verified loud (0 mumble), parallel chamber peak=${maxFinalPeak.toFixed(3)}, audioWrites=${audioWrites.length}.`);
+
+console.log('4b. Testing Full Sound Suite overrides (40 Genre_Bin projects, kits, kicks, IDM, FX)...');
+assert.ok(GENRE_BIN_PROJECTS.length >= 40, `Expected >=40 Genre_Bin projects, got ${GENRE_BIN_PROJECTS.length}`);
+const customScene = createSceneWithOverrides(0x4242, { projectId: 'fc_hangars_liquides' });
+assert.equal(customScene.primaryProject.id, 'fc_hangars_liquides');
+const customCoupled = coupleTapeToHaecceityFrame(customScene, testTape, CHAMBER_PRESETS[0].camera, testChamber, {
+  kitIndex: 10,
+  kickRecipe: 2,
+  idmModel: 5,
+  routingIndex: 6,
+  artifactMode: 2,
+  glitchFxMode: 4,
+  chopScrewMode: 'slow',
+  psychoMode: 4,
+});
+assert.equal(customCoupled.frame.kitIndex, 10);
+assert.equal(customCoupled.frame.kick.recipe, 2);
+assert.equal(customCoupled.frame.idm.model, 5);
+assert.equal(customCoupled.frame.unstableDsp.routingIndex, 6);
+assert.equal(customCoupled.frame.artifact.model, 2);
+assert.equal(customCoupled.frame.glitch.model, 4);
+assert.ok(customCoupled.frame.chopScrew.wet > 0.5);
+assert.equal(customCoupled.frame.psychoacoustics.model, 4);
+console.log('   PASS: All 40 Genre_Bin projects and sound suite overrides wired cleanly.');
+
+console.log('5. Verifying ALL 104+ Haecceity shaders (51 BG + 40 Glitch) resolve & transpile from haecceity-sdf/...');
+const manifest = JSON.parse(fs.readFileSync(path.join(haecceityRoot, 'shaders/manifest.json'), 'utf8'));
+const inc = {
+  'visual_panel_sampling.gdshaderinc': fs.readFileSync(path.join(haecceityRoot, 'shaders/glitch/visual_panel_sampling.gdshaderinc'), 'utf8'),
+  'kinetic_moves.gdshaderinc': fs.readFileSync(path.join(haecceityRoot, 'shaders/glitch/kinetic_moves.gdshaderinc'), 'utf8'),
+};
+assert.equal(manifest.backgrounds.length, 51);
+assert.equal(manifest.glitches.length, 40);
+for (const b of manifest.backgrounds) {
+  const rel = path.resolve(sdfRoot, '../haecceity', b.path.replace(/^\.\//, ''));
+  assert.ok(fs.existsSync(rel), `Missing background shader at ${rel}`);
+  const glsl = transpileCanvasItem(fs.readFileSync(rel, 'utf8'), inc);
+  assert.ok(!/shader_type|render_mode|hint_|source_color/.test(glsl), `Leaked Godot syntax in ${b.id}`);
+}
+for (const g of manifest.glitches) {
+  const rel = path.resolve(sdfRoot, '../haecceity', g.path.replace(/^\.\//, ''));
+  assert.ok(fs.existsSync(rel), `Missing glitch shader at ${rel}`);
+  const glsl = transpileCanvasItem(fs.readFileSync(rel, 'utf8'), inc);
+  assert.ok(!/shader_type|render_mode|hint_|source_color/.test(glsl), `Leaked Godot syntax in ${g.id}`);
+}
+console.log('   PASS: All 51 backgrounds and 40 glitch shaders resolved & transpiled cleanly from haecceity-sdf/.');

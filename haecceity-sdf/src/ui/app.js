@@ -1,0 +1,1162 @@
+/**
+ * Haecceity // SDF — Pure Zero-Chrome Endless Generative Soundscapes & 3D SDF-VM Instruments
+ *
+ *  - Zero menus, zero text chrome, zero MumbleSpeak.
+ *  - Full Haecceity DSP engine (12 procedural drumkits x 8 voices, 8 kick recipes, 7 IDM models,
+ *    8 unstable DSP routings, 40 Genre_Bin sound worlds, 4 master FX) chained into the
+ *    6-Engine 3D Object Instrument Bank (Acid 303, Karplus-Strong Bells, Crystal FM Chords,
+ *    Supersaw Pads, Dub Chords, Microsound Glitch) + 8-line Hadamard FDN Chamber!
+ *  - Seamless dual-sector 3D world with continuous spatial audio crossfading.
+ *  - Controls:
+ *      WASD / Arrows: walk · Shift: sprint · Space: JUMP ONLY
+ *      Drag or L (pointer-lock): look · LMB: fire · RMB: alt-fire · Wheel: stretch/shrink
+ *      1-6: weapons · [ ]: 51 sky BGs · N/M: 13 sky FGs · ; ': 40 sky glitches
+ *      , .: 40 sound worlds · K: 12 drumkits · J: 8 kicks · R: reroll · Z: undo · F: FPS/Orbit · P: pause
+ */
+
+import {
+  CHAMBER_PRESETS,
+  GENRE_BIN_PROJECTS,
+  INST_COUNT,
+  OP,
+  PATCH_TOOLS,
+  SECTOR_SIZE,
+  applyAudioErosion,
+  applyPatchTool,
+  blendHaecceityFrames,
+  coupleTapeToHaecceityFrame,
+  createSceneWithOverrides,
+  generateArchetypeChamber,
+  hex2,
+  pickSurfaceAtNdc,
+  probeAcousticChamber,
+  scrubInstructionParam,
+  sectorHash16,
+  stepFpsPlayer,
+} from '../sdf/sdf-vm.js';
+import { SdfHaecceityAudioBridge } from '../audio/sdf-audio-bridge.js';
+import { SdfHaecceityRenderer } from '../visual/sdf-renderer.js';
+import { FG_FIELD_NAMES } from '../visual/haecceity-suite.js';
+import { SdfHudOverlay } from '../visual/hud-overlay.js';
+import { WEAPON_DEFS } from '../visual/fps-weapons.js';
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+// Exact Haecceity Web channel balance (with MumbleSpeak 0.0) + subtle parallel 3D room reflection send!
+const MIX_DEFAULTS = {
+  haecceity: {
+    kickGain: 0.62,
+    drumGain: 0.78,
+    idmGain: 0.90,
+    unstableGain: 0.56,
+    mumbleGain: 0.0,
+    masterGain: 0.88,
+  },
+  chamber: {
+    chamberGain: 0.24,
+    masterGain: 0.90,
+  },
+};
+
+class HaecceitySdfApp {
+  constructor() {
+    this.worldSeed = Math.floor(Math.random() * 0x10000);
+    this.sectors = new Map();
+    this.activeTool = 'mutate';
+
+    this.soundCfg = {
+      projectId: null,
+      archetype: null,
+      kitIndex: null,
+      kickRecipe: null,
+      idmModel: null,
+      routingIndex: null,
+      artifactMode: null,
+      glitchFxMode: null,
+      chopScrewMode: null,
+      psychoMode: null,
+    };
+
+    this.weaponMod = {
+      mutShift: 0,
+      subOpen: 0,
+      stretchBias: 0,
+      warpBias: 0,
+      xorSurge: 0,
+    };
+
+    // Boot at origin sector (0, 0) using Haecceity Web's iconic 0xDEAD sound engine + Preset 01 vault
+    this.sectorCoords = [0, 0];
+    this.sectorOrigin = [0, 0, 0];
+    this.currentSector = this.getOrCreateSector(0, 0, { initialPreset: 0, fixedSeed16: 0xdead });
+    this.neighborSector = this.getOrCreateSector(0, -1);
+    this.neighborOrigin = [0, 0, -SECTOR_SIZE];
+    this.neighborKey = this.neighborSector.key;
+
+    this.tape = this.currentSector.tape;
+    this.scene = this.currentSector.scene;
+    this.integrity = this.currentSector.integrity;
+    this.excisedStack = this.currentSector.excisedStack;
+    this.undoStack = [];
+    this.morphWash = 0;
+
+    this.cam = {
+      mode: 'fps',
+      pos: [...CHAMBER_PRESETS[0].fps.pos],
+      velY: 0,
+      yaw: CHAMBER_PRESETS[0].fps.yaw,
+      pitch: CHAMBER_PRESETS[0].fps.pitch,
+      dist: CHAMBER_PRESETS[0].camera.dist,
+      target: [0, 0.25, 0],
+    };
+
+    this.holdFire = null;
+    this.walkDistAccum = 0;
+    this.footSide = 1;
+
+    this.keys = new Set();
+    this.pointerLocked = false;
+    this.lastPointerUnlockMs = 0;
+    this.touchMove = { fwd: 0, strafe: 0, jump: false };
+    this.lastFrameMs = performance.now();
+    this.moveSpeed = 0;
+    this.hoverHit = null;
+    this.writeInst = -1;
+    this.writeFlash = 0;
+
+    this.autoErode = true;
+    this.playing = false;
+    this.audioConfigured = false;
+    this.lastAudioSyncMs = 0;
+    this.lastProbeMs = 0;
+
+    // Keyboard-cycled shader/sound indices
+    this.bgCycleIdx = -1;
+    this.fgCycleIdx = -1;
+    this.glCycleIdx = -1;
+    this.projCycleIdx = -1;
+
+    this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+    this.coupled = this.computeBlendedCoupled();
+
+    this.renderer = new SdfHaecceityRenderer(document.getElementById('gl-canvas'));
+    this.hud = new SdfHudOverlay(document.getElementById('hud-canvas'));
+    this.audio = new SdfHaecceityAudioBridge({
+      onHaecceityTelemetry: (t) => this.renderer.updateHaecceityTelemetry(t),
+      onChamberTelemetry: (t) => this.renderer.updateChamberTelemetry(t),
+      onAudioWrite: (ev) => this.onAudioWrite(ev),
+    });
+
+    this.setupAudioUnlock();
+    this.setupHaecceityButton();
+    this.setupMobileControls();
+    this.setupViewportInteraction();
+    this.setupKeyboard();
+
+    this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0);
+    this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0, snap: true });
+    this.startLoop();
+  }
+
+  getOrCreateSector(sx, sz, { initialPreset = null, fixedSeed16 = null } = {}) {
+    const key = `${sx},${sz}`;
+    if (this.sectors.has(key)) return this.sectors.get(key);
+
+    const seed16 = typeof fixedSeed16 === 'number' ? (fixedSeed16 & 0xffff) : sectorHash16(this.worldSeed, sx, sz);
+    const glCount = this.renderer?.manifest?.glitches?.length || 40;
+    const scene = createSceneWithOverrides(seed16, {
+      projectId: this.soundCfg.projectId,
+      archetype: this.soundCfg.archetype,
+      glitchCount: glCount,
+    });
+    const tape = typeof initialPreset === 'number'
+      ? new Uint8Array(CHAMBER_PRESETS[initialPreset].tape)
+      : generateArchetypeChamber(seed16, scene.tempoArchetype);
+
+    const sector = {
+      sx,
+      sz,
+      key,
+      seed16,
+      scene,
+      tape,
+      integrity: new Float32Array(INST_COUNT).fill(1.0),
+      excisedStack: [],
+    };
+    this.sectors.set(key, sector);
+    return sector;
+  }
+
+  getNeighborRef() {
+    if (!this.neighborSector || this.cam.mode !== 'fps') return null;
+    return { tape: this.neighborSector.tape, origin: this.neighborOrigin, sector: this.neighborSector };
+  }
+
+  updateNeighborSector() {
+    if (this.cam.mode !== 'fps') return;
+    const [sx, sz] = this.sectorCoords;
+    const lx = this.cam.pos[0] - this.sectorOrigin[0];
+    const lz = this.cam.pos[2] - this.sectorOrigin[2];
+    const fx = Math.sin(this.cam.yaw || 0) * 2.6;
+    const fz = -Math.cos(this.cam.yaw || 0) * 2.6;
+    const tx = lx + fx * clamp(1.0 - Math.hypot(lx, lz) / 5.0, 0.15, 1.0);
+    const tz = lz + fz * clamp(1.0 - Math.hypot(lx, lz) / 5.0, 0.15, 1.0);
+
+    let nx = sx, nz = sz;
+    if (Math.abs(tx) >= Math.abs(tz)) nx = sx + (tx >= 0 ? 1 : -1);
+    else nz = sz + (tz >= 0 ? 1 : -1);
+
+    const key = `${nx},${nz}`;
+    if (key === this.neighborKey) return;
+
+    this.neighborSector = this.getOrCreateSector(nx, nz);
+    this.neighborOrigin = [nx * SECTOR_SIZE, 0, nz * SECTOR_SIZE];
+    this.neighborKey = key;
+    this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+  }
+
+  computeBlendedCoupled() {
+    const a = coupleTapeToHaecceityFrame(
+      this.scene, this.tape, this.cam, this.chamber, this.soundCfg,
+      { aimHit: this.hoverHit, weaponMod: this.weaponMod }
+    );
+    this.morphWash = 0;
+
+    if (this.cam.mode === 'fps' && this.neighborSector) {
+      const dx = this.neighborOrigin[0] - this.sectorOrigin[0];
+      const dz = this.neighborOrigin[2] - this.sectorOrigin[2];
+      const len = Math.hypot(dx, dz) || SECTOR_SIZE;
+      const proj = ((this.cam.pos[0] - this.sectorOrigin[0]) * (dx / len)
+                  + (this.cam.pos[2] - this.sectorOrigin[2]) * (dz / len)) / len;
+      const rawT = clamp((proj - 0.14) / 0.72, 0, 1);
+      const blendT = rawT * rawT * (3 - 2 * rawT);
+      this.morphWash = Math.sin(clamp((proj - 0.10) / 0.80, 0, 1) * Math.PI) * 0.72;
+
+      if (blendT > 0.01) {
+        const b = coupleTapeToHaecceityFrame(
+          this.neighborSector.scene, this.neighborSector.tape, this.cam, this.chamber, this.soundCfg,
+          { aimHit: this.hoverHit, weaponMod: this.weaponMod }
+        );
+        const frame = blendHaecceityFrames(a.frame, b.frame, blendT);
+        const lerp = (u, v) => u + (v - u) * blendT;
+        const worldSculpt = {
+          cutoffNorm: lerp(a.worldSculpt.cutoffNorm, b.worldSculpt.cutoffNorm),
+          morphWash: this.morphWash,
+        };
+        return { ...a, frame, worldSculpt };
+      }
+    }
+
+    return {
+      ...a,
+      worldSculpt: { ...a.worldSculpt, morphWash: this.morphWash },
+    };
+  }
+
+  checkSectorTransition() {
+    if (this.cam.mode !== 'fps') return;
+    this.updateNeighborSector();
+
+    const sx = Math.round(this.cam.pos[0] / SECTOR_SIZE);
+    const sz = Math.round(this.cam.pos[2] / SECTOR_SIZE);
+    if (sx === this.sectorCoords[0] && sz === this.sectorCoords[1]) return;
+
+    this.stopHoldBeam();
+    const prevSector = this.currentSector;
+    const prevOrigin = [...this.sectorOrigin];
+
+    this.sectorCoords = [sx, sz];
+    this.sectorOrigin = [sx * SECTOR_SIZE, 0, sz * SECTOR_SIZE];
+    this.currentSector = this.getOrCreateSector(sx, sz);
+    this.neighborSector = prevSector;
+    this.neighborOrigin = prevOrigin;
+    this.neighborKey = prevSector.key;
+
+    this.tape = this.currentSector.tape;
+    this.scene = this.currentSector.scene;
+    this.integrity = this.currentSector.integrity;
+    this.excisedStack = this.currentSector.excisedStack;
+
+    this.weaponMod.xorSurge *= 0.35;
+    this.weaponMod.subOpen *= 0.45;
+
+    this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.75);
+    this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+    this.audio.sendChamber({ type: 'sectorBridge', amount: 0.62 });
+    this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
+
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.45, snap: true });
+  }
+
+  setupAudioUnlock() {
+    const unlockAndStart = () => {
+      this.audio.unlock();
+      if (!this.audioConfigured) {
+        void this.bootAudioAndPlay().catch((err) => console.error(err));
+      }
+    };
+    for (const ev of ['touchstart', 'pointerdown', 'mousedown', 'keydown']) {
+      window.addEventListener(ev, unlockAndStart, { capture: true, passive: true });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.audio.ctx) this.audio.unlock();
+    });
+  }
+
+  async bootAudioAndPlay() {
+    this.audio.unlock();
+    if (!this.audio.ready) {
+      await this.audio.init();
+    }
+    if (!this.audioConfigured) {
+      this.audioConfigured = true;
+      this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
+      for (const [key, value] of Object.entries(MIX_DEFAULTS.haecceity)) {
+        this.audio.sendHaecceity({ type: 'mixParam', key, value });
+      }
+      for (const [key, value] of Object.entries(MIX_DEFAULTS.chamber)) {
+        this.audio.sendChamber({ type: 'mixParam', key, value });
+      }
+      this.audio.sendChamber({ type: 'erodeConfig', enabled: this.autoErode });
+      this.pushAudioState(true);
+    }
+    if (!this.playing) {
+      this.playing = true;
+      const bpm = this.coupled.frame.bpm;
+      this.audio.sendHaecceity({ type: 'transport', playing: true, bpm });
+      this.audio.sendChamber({ type: 'transport', playing: true, bpm });
+    }
+  }
+
+  pushUndoSnapshot() {
+    this.undoStack.push({
+      sectorKey: this.currentSector.key,
+      tape: new Uint8Array(this.tape),
+      integrity: new Float32Array(this.integrity),
+    });
+    if (this.undoStack.length > 64) this.undoStack.shift();
+  }
+
+  undoMutation() {
+    if (this.undoStack.length === 0) return;
+    const snap = this.undoStack.pop();
+    const targetSec = this.sectors.get(snap.sectorKey) || this.currentSector;
+    targetSec.tape.set(snap.tape);
+    targetSec.integrity.set(snap.integrity);
+    this.renderer.setNopDissolve(-1, 0);
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.45 });
+  }
+
+  syncTapeEverywhere({ forceAudio = false, pulse = 0, snap = false } = {}) {
+    this.renderer.setTape(this.tape, { snap });
+    this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+    this.coupled = this.computeBlendedCoupled();
+
+    this.renderer.setVisual(this.coupled.frame.visual, this.coupled.x, this.coupled.y);
+    this.hud.setState({ targetIntegrity: this.getHoveredIntegrity() });
+    this.pushAudioState(forceAudio, pulse);
+  }
+
+  pushAudioState(force = false, pulse = 0) {
+    const now = performance.now();
+    if (!force && now - this.lastAudioSyncMs < 34) return;
+    this.lastAudioSyncMs = now;
+
+    this.audio.sendHaecceity({ type: 'xyFrame', frame: this.coupled.frame });
+    this.audio.sendChamber({
+      type: 'tape',
+      bytes: new Uint8Array(this.tape),
+      baseHz: this.coupled.frame.unstableDsp?.droneBaseHz || 55,
+      pulse,
+    });
+    this.audio.sendChamber({
+      type: 'chamberRays',
+      proximity: this.chamber.proximity,
+      stereoSkew: this.chamber.stereoSkew,
+      enclosure: this.chamber.enclosure,
+      rays: this.chamber.rays.map((r) => ({
+        delayMs: r.delayMs,
+        fb: r.fb * (r.inst >= 0 ? (0.45 + 0.55 * (this.integrity[r.inst] ?? 1)) : 1),
+        dampHz: r.dampHz,
+        drive: r.drive,
+        shimmer: r.shimmer,
+        inst: r.inst,
+      })),
+    });
+    if (this.coupled.worldSculpt) {
+      this.audio.sendChamber({ type: 'worldSculpt', ...this.coupled.worldSculpt });
+    }
+    if (this.playing) {
+      this.audio.sendChamber({ type: 'transport', playing: true, bpm: this.coupled.frame.bpm });
+    }
+  }
+
+  getHoveredIntegrity() {
+    const inst = this.hoverHit?.hit ? this.hoverHit.inst : -1;
+    return (inst >= 0 && inst < INST_COUNT) ? (this.integrity[inst] ?? 1.0) : 1.0;
+  }
+
+  stopHoldBeam() {
+    if (!this.holdFire) return;
+    this.holdFire = null;
+    this.hud.weapons.setSustainBeam(null);
+    this.audio.sendChamber({ type: 'weaponBeam', mode: 0 });
+    this.renderer.setNopDissolve(-1, 0);
+  }
+
+  fireWeaponAt(inst, toolId, hitPos3D, { alt = false, targetSector = 0 } = {}) {
+    const isNeighbor = targetSector === 1 && this.neighborSector;
+    const activeTape = isNeighbor ? this.neighborSector.tape : this.tape;
+    const activeOrigin = isNeighbor ? this.neighborOrigin : this.sectorOrigin;
+    const wDef = WEAPON_DEFS[toolId] || WEAPON_DEFS.mutate;
+    const addrHex = hex2(inst * 4);
+    const paramByte = activeTape[inst * 4 + 1] || 128;
+
+    if (toolId === 'nop' && alt) {
+      if (inst >= 0 && this.integrity[inst] < 0.99) {
+        this.integrity[inst] = 1.0;
+        this.hud.weapons.fire('nop', hitPos3D, { alt: true, addrHex });
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 6, param: paramByte, alt: true });
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.65 });
+        return;
+      }
+      if (this.excisedStack.length > 0) {
+        const rec = this.excisedStack.pop();
+        this.pushUndoSnapshot();
+        this.tape.set(rec.bytes, rec.inst * 4);
+        this.integrity[rec.inst] = 1.0;
+        this.hud.weapons.fire('nop', hitPos3D, { alt: true, addrHex: hex2(rec.inst * 4) });
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 6, param: 190, alt: true });
+        this.renderer.triggerWeaponReaction({ inst: rec.inst, weaponIdx: 1, hitPos: hitPos3D });
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.9 });
+        return;
+      }
+      return;
+    }
+
+    if (toolId === 'mutate') {
+      this.weaponMod.mutShift = (this.weaponMod.mutShift + (alt ? 11 : 1)) % 12;
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: (inst + 2) % 8, vel: 0.96 });
+    } else if (toolId === 'carve') {
+      this.weaponMod.subOpen = clamp(this.weaponMod.subOpen + (alt ? -0.52 : 0.52), -0.75, 1.25);
+      this.audio.sendHaecceity({ type: 'trigKick', vel: alt ? 1.15 : 0.88 });
+    } else if (toolId === 'stretch') {
+      this.weaponMod.stretchBias = clamp(this.weaponMod.stretchBias + (alt ? -0.22 : 0.22), -1.0, 1.0);
+    } else if (toolId === 'warp') {
+      this.weaponMod.warpBias = clamp(this.weaponMod.warpBias + (alt ? -0.48 : 0.48), 0, 1.6);
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: 5, vel: 0.94 });
+    } else if (toolId === 'xor') {
+      this.weaponMod.xorSurge = clamp(this.weaponMod.xorSurge + 0.92, 0, 1.45);
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: 3, vel: 1.0 });
+    }
+
+    this.hud.weapons.fire(toolId, hitPos3D, { alt, addrHex });
+    this.audio.sendChamber({ type: 'weaponFire', weapon: wDef.idx, param: paramByte, alt });
+
+    this.pushUndoSnapshot();
+    const res = applyPatchTool(activeTape, inst, toolId, {
+      alt,
+      hitPos: hitPos3D,
+      sectorOrigin: activeOrigin,
+    });
+    if (isNeighbor) {
+      this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+    }
+    this.writeInst = res.inst;
+    this.writeFlash = 1.0;
+    this.renderer.triggerWeaponReaction({
+      inst: res.inst,
+      weaponIdx: wDef.idx,
+      hitPos: hitPos3D,
+    });
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.95 });
+  }
+
+  updateHoldBeam(dt) {
+    if (!this.holdFire) return;
+    const hf = this.holdFire;
+    const hit = this.pointerLocked ? this.pickCenterCrosshair() : this.hoverHit;
+    if (!hit || !hit.hit || hit.inst < 0) {
+      this.hud.weapons.setSustainBeam(null);
+      this.audio.sendChamber({ type: 'weaponBeam', mode: 0 });
+      this.renderer.setNopDissolve(-1, 0);
+      return;
+    }
+
+    const inst = hit.inst;
+    const addrHex = hex2(inst * 4);
+
+    if (hf.toolId === 'stretch') {
+      hf.accumScrub += dt * 42;
+      const dir = hf.alt ? -1 : 1;
+      let changed = false;
+      while (hf.accumScrub >= 1) {
+        hf.accumScrub -= 1;
+        scrubInstructionParam(this.tape, inst, 1, dir * 2);
+        scrubInstructionParam(this.tape, inst, 2, dir * 1);
+        changed = true;
+      }
+      this.weaponMod.stretchBias = clamp(this.weaponMod.stretchBias + dir * dt * 0.48, -1.0, 1.0);
+      const pVal = this.tape[inst * 4 + 1];
+      this.hud.weapons.setSustainBeam({ toolId: 'stretch', target3D: hit.pos, alt: hf.alt, progress: pVal / 255, paramVal: pVal });
+      this.audio.sendChamber({ type: 'weaponBeam', mode: hf.alt ? -3 : 3, progress: pVal / 255, param: pVal });
+      this.renderer.triggerWeaponReaction({ inst, weaponIdx: 3, hitPos: hit.pos });
+      if (changed) this.syncTapeEverywhere({ forceAudio: false, pulse: 0.25 });
+      return;
+    }
+
+    if (hf.toolId === 'nop' && !hf.alt) {
+      const tOp = this.tape[inst * 4] & 0x0f;
+      if (inst <= 1 || tOp === OP.FLOOR || (inst <= 6 && (tOp === OP.UNION || tOp === OP.SMOOTH))) {
+        this.hud.weapons.setSustainBeam(null);
+        this.audio.sendChamber({ type: 'weaponBeam', mode: 0 });
+        return;
+      }
+
+      const drainRate = 1.0 / 1.4;
+      this.integrity[inst] = Math.max(0, this.integrity[inst] - dt * drainRate);
+      const dmg = 1.0 - this.integrity[inst];
+      this.renderer.setNopDissolve(inst, dmg);
+      this.hud.setState({ targetIntegrity: this.integrity[inst] });
+      this.hud.weapons.setSustainBeam({ toolId: 'nop', target3D: hit.pos, alt: false, progress: dmg });
+      this.audio.sendChamber({ type: 'weaponBeam', mode: 6, progress: dmg, param: this.tape[inst * 4 + 1] });
+      this.pushAudioState(false, 0.15);
+
+      if (this.integrity[inst] <= 0) {
+        this.pushUndoSnapshot();
+        this.excisedStack.push({
+          inst,
+          bytes: new Uint8Array(this.tape.subarray(inst * 4, inst * 4 + 4)),
+        });
+        if (this.excisedStack.length > 16) this.excisedStack.shift();
+
+        applyPatchTool(this.tape, inst, 'nop');
+        this.integrity[inst] = 1.0;
+        this.stopHoldBeam();
+        this.hud.weapons.fire('nop', hit.pos, { excisionComplete: true, addrHex });
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 7, param: 64 });
+        this.writeInst = inst;
+        this.writeFlash = 1.0;
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 1.0 });
+      }
+    }
+  }
+
+  rerollHaecceityScene() {
+    this.stopHoldBeam();
+    this.pushUndoSnapshot();
+    const nextSeed = Math.floor(Math.random() * 0x10000);
+    const glCount = this.renderer.manifest?.glitches?.length || 40;
+    this.scene = createSceneWithOverrides(nextSeed, {
+      projectId: this.soundCfg.projectId,
+      archetype: this.soundCfg.archetype,
+      glitchCount: glCount,
+    });
+    this.currentSector.scene = this.scene;
+    this.tape.set(generateArchetypeChamber(nextSeed, this.scene.tempoArchetype));
+    this.integrity.fill(1.0);
+    this.worldSeed = nextSeed;
+    this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.85);
+    this.renderer.resetSimulations();
+    this.audio.sendChamber({ type: 'sectorBridge', amount: 0.55 });
+    this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.9, snap: true });
+  }
+
+  toggleCameraMode() {
+    this.stopHoldBeam();
+    const next = this.cam.mode === 'fps' ? 'orbit' : 'fps';
+    this.cam.mode = next;
+    if (next === 'fps') {
+      this.cam.pos = [this.sectorOrigin[0], -0.68, this.sectorOrigin[2] + 4.15];
+      this.cam.velY = 0;
+      this.cam.yaw = 0;
+      this.cam.pitch = 0.25;
+    } else {
+      if (document.pointerLockElement) document.exitPointerLock?.();
+      this.cam.yaw = 0.62;
+      this.cam.pitch = 0.28;
+      this.cam.dist = 5.8;
+      this.cam.target = [this.sectorOrigin[0], 0.25, this.sectorOrigin[2]];
+    }
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0 });
+  }
+
+  selectTool(toolId) {
+    this.stopHoldBeam();
+    this.activeTool = toolId;
+    this.hud.weapons.selectWeapon(toolId);
+  }
+
+  pickCenterCrosshair() {
+    const hudCanvas = document.getElementById('hud-canvas');
+    const rect = hudCanvas.getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
+    const hit = pickSurfaceAtNdc(this.tape, this.cam, 0, 0, aspect, this.sectorOrigin, this.getNeighborRef());
+    this.hoverHit = hit;
+    this.hud.setState({ hoverHit: hit, targetIntegrity: this.getHoveredIntegrity() });
+    this.audio.sendChamber({
+      type: 'hover',
+      inst: hit.hit ? hit.inst : -1,
+      dist: hit.t,
+      mat: hit.mat,
+    });
+    return hit;
+  }
+
+  pickAtClientPos(clientX, clientY) {
+    const hudCanvas = document.getElementById('hud-canvas');
+    const rect = hudCanvas.getBoundingClientRect();
+    const ndcX = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ndcY = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+    const aspect = rect.width / Math.max(1, rect.height);
+    const hit = pickSurfaceAtNdc(this.tape, this.cam, ndcX, ndcY, aspect, this.sectorOrigin, this.getNeighborRef());
+    this.hoverHit = hit;
+    this.hud.setCursor(clientX - rect.left, clientY - rect.top, true);
+    this.hud.setState({ hoverHit: hit, targetIntegrity: this.getHoveredIntegrity() });
+    this.audio.sendChamber({
+      type: 'hover',
+      inst: hit.hit ? hit.inst : -1,
+      dist: hit.t,
+      mat: hit.mat,
+    });
+    return hit;
+  }
+
+  setupHaecceityButton() {
+    const btn = document.getElementById('haecceity-btn');
+    if (!btn) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      btn.blur(); // Ensure Space never re-triggers rerandomise!
+      this.audio.unlock();
+      void this.bootAudioAndPlay().catch((err) => console.error(err));
+      this.rerollHaecceityScene();
+    });
+  }
+
+  setupMobileControls() {
+    const pad = document.getElementById('touch-move-pad');
+    const knob = document.getElementById('touch-move-knob');
+    const fireBtn = document.getElementById('touch-fire');
+    const altBtn = document.getElementById('touch-alt');
+    const jumpBtn = document.getElementById('touch-jump');
+    const wpnBtn = document.getElementById('touch-weapon');
+    if (!pad || !knob) return;
+
+    let movePtrId = null;
+    const maxR = 38;
+    const updatePad = (clientX, clientY) => {
+      const r = pad.getBoundingClientRect();
+      const cx = r.left + r.width * 0.5;
+      const cy = r.top + r.height * 0.5;
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) {
+        dx = (dx / dist) * maxR;
+        dy = (dy / dist) * maxR;
+      }
+      knob.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      this.touchMove.strafe = clamp(dx / maxR, -1, 1);
+      this.touchMove.fwd = clamp(-dy / maxR, -1, 1);
+    };
+    const resetPad = () => {
+      movePtrId = null;
+      knob.style.transform = 'translate3d(0, 0, 0)';
+      this.touchMove.fwd = 0;
+      this.touchMove.strafe = 0;
+    };
+
+    pad.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.audio.unlock();
+      void this.bootAudioAndPlay().catch(() => {});
+      movePtrId = e.pointerId;
+      try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+      updatePad(e.clientX, e.clientY);
+    });
+    pad.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== movePtrId) return;
+      e.preventDefault();
+      updatePad(e.clientX, e.clientY);
+    });
+    const endPad = (e) => {
+      if (e.pointerId !== movePtrId) return;
+      try { if (pad.hasPointerCapture(e.pointerId)) pad.releasePointerCapture(e.pointerId); } catch (_) {}
+      resetPad();
+    };
+    pad.addEventListener('pointerup', endPad);
+    pad.addEventListener('pointercancel', endPad);
+
+    const bindActionFire = (btn, alt) => {
+      if (!btn) return;
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        btn.blur();
+        btn.classList.add('is-active');
+        this.audio.unlock();
+        void this.bootAudioAndPlay().catch(() => {});
+        const hit = this.pickCenterCrosshair();
+        const isCont = this.activeTool === 'stretch' || (this.activeTool === 'nop' && !alt);
+        if (isCont) {
+          this.holdFire = { btn: alt ? 2 : 0, toolId: this.activeTool, alt, accumScrub: 0 };
+          return;
+        }
+        if (hit.hit && hit.inst >= 0) {
+          this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
+        } else if (this.activeTool === 'nop' && alt) {
+          this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
+        } else {
+          this.hud.weapons.fire(this.activeTool, hit.pos, { alt });
+          this.audio.sendChamber({ type: 'weaponFire', weapon: WEAPON_DEFS[this.activeTool].idx, param: 96, alt });
+        }
+      });
+      const release = () => {
+        btn.classList.remove('is-active');
+        this.stopHoldBeam();
+      };
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointercancel', release);
+      btn.addEventListener('pointerleave', release);
+    };
+    bindActionFire(fireBtn, false);
+    bindActionFire(altBtn, true);
+
+    if (jumpBtn) {
+      jumpBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        jumpBtn.blur();
+        jumpBtn.classList.add('is-active');
+        this.audio.unlock();
+        void this.bootAudioAndPlay().catch(() => {});
+        this.touchMove.jump = true;
+      });
+      const stopJump = () => {
+        jumpBtn.classList.remove('is-active');
+        this.touchMove.jump = false;
+      };
+      jumpBtn.addEventListener('pointerup', stopJump);
+      jumpBtn.addEventListener('pointercancel', stopJump);
+      jumpBtn.addEventListener('pointerleave', stopJump);
+    }
+
+    if (wpnBtn) {
+      wpnBtn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        wpnBtn.blur();
+        wpnBtn.classList.add('is-active');
+        this.audio.unlock();
+        void this.bootAudioAndPlay().catch(() => {});
+        const curIdx = PATCH_TOOLS.findIndex((t) => t.id === this.activeTool);
+        const nextTool = PATCH_TOOLS[(curIdx + 1) % PATCH_TOOLS.length];
+        if (nextTool) this.selectTool(nextTool.id);
+      });
+      const stopWpn = () => wpnBtn.classList.remove('is-active');
+      wpnBtn.addEventListener('pointerup', stopWpn);
+      wpnBtn.addEventListener('pointercancel', stopWpn);
+    }
+  }
+
+  setupViewportInteraction() {
+    const hudCanvas = document.getElementById('hud-canvas');
+    let pointerDown = false;
+    let dragged = false;
+    let startX = 0, startY = 0, lastX = 0, lastY = 0;
+    let downBtn = 0;
+    let lastHoverPickMs = 0;
+
+    document.addEventListener('pointerlockchange', () => {
+      const wasLocked = this.pointerLocked;
+      this.pointerLocked = document.pointerLockElement === hudCanvas;
+      if (wasLocked && !this.pointerLocked) {
+        this.lastPointerUnlockMs = performance.now();
+      }
+      this.hud.setState({ pointerLocked: this.pointerLocked });
+    });
+
+    const isContinuousWeapon = (tool, btn) => {
+      if (tool === 'stretch') return true;
+      if (tool === 'nop' && btn === 0) return true;
+      return false;
+    };
+
+    hudCanvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.audio.unlock();
+      void this.bootAudioAndPlay().catch((err) => console.error(err));
+
+      const alt = e.button === 2;
+
+      if (this.pointerLocked) {
+        const hit = this.pickCenterCrosshair();
+        if (isContinuousWeapon(this.activeTool, e.button)) {
+          this.holdFire = { btn: e.button, toolId: this.activeTool, alt, accumScrub: 0 };
+          return;
+        }
+        if (hit.hit && hit.inst >= 0) {
+          this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
+        } else if (this.activeTool === 'nop' && alt) {
+          this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
+        } else {
+          this.hud.weapons.fire(this.activeTool, hit.pos, { alt });
+          this.audio.sendChamber({ type: 'weaponFire', weapon: WEAPON_DEFS[this.activeTool].idx, param: 96, alt });
+        }
+        return;
+      }
+
+      downBtn = e.button;
+      pointerDown = true;
+      dragged = false;
+      startX = lastX = e.clientX;
+      startY = lastY = e.clientY;
+      try { hudCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+
+      const hit = this.pickAtClientPos(e.clientX, e.clientY);
+      if (isContinuousWeapon(this.activeTool, e.button) && hit.hit && hit.inst >= 0) {
+        this.holdFire = { btn: e.button, toolId: this.activeTool, alt, accumScrub: 0 };
+      }
+    });
+
+    hudCanvas.addEventListener('pointermove', (e) => {
+      if (this.pointerLocked && this.cam.mode === 'fps') {
+        const mx = e.movementX || 0;
+        const my = e.movementY || 0;
+        this.cam.yaw += mx * 0.0028;
+        this.cam.pitch = clamp(this.cam.pitch - my * 0.0026, -1.25, 1.25);
+        this.hud.weapons.addLookSway(mx, my);
+        const now = performance.now();
+        if (now - lastHoverPickMs >= 28) {
+          lastHoverPickMs = now;
+          this.updateNeighborSector();
+          this.pickCenterCrosshair();
+          this.coupled = this.computeBlendedCoupled();
+          this.pushAudioState(false, 0);
+        }
+        return;
+      }
+
+      if (pointerDown && !this.holdFire) {
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        if (!dragged && Math.hypot(e.clientX - startX, e.clientY - startY) > 5) {
+          dragged = true;
+          hudCanvas.classList.add('is-orbiting');
+        }
+        if (dragged) {
+          if (this.cam.mode === 'fps') {
+            this.cam.yaw += dx * 0.0046;
+            this.cam.pitch = clamp(this.cam.pitch - dy * 0.0042, -1.22, 1.22);
+            this.hud.weapons.addLookSway(dx * 1.4, dy * 1.4);
+          } else {
+            this.cam.yaw -= dx * 0.0068;
+            this.cam.pitch = clamp(this.cam.pitch + dy * 0.0058, -1.18, 1.25);
+          }
+          lastX = e.clientX;
+          lastY = e.clientY;
+
+          const now = performance.now();
+          if (now - this.lastProbeMs > 34) {
+            this.lastProbeMs = now;
+            this.updateNeighborSector();
+            this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+            this.coupled = this.computeBlendedCoupled();
+            this.renderer.setVisual(this.coupled.frame.visual, this.coupled.x, this.coupled.y);
+            this.pushAudioState(false, 0);
+          }
+        }
+        return;
+      }
+
+      const now = performance.now();
+      if (now - lastHoverPickMs >= 26) {
+        lastHoverPickMs = now;
+        this.pickAtClientPos(e.clientX, e.clientY);
+      } else {
+        const rect = hudCanvas.getBoundingClientRect();
+        this.hud.setCursor(e.clientX - rect.left, e.clientY - rect.top, true);
+      }
+    });
+
+    const endPointer = (e) => {
+      const wasHold = !!this.holdFire;
+      this.stopHoldBeam();
+
+      if (!pointerDown) return;
+      pointerDown = false;
+      hudCanvas.classList.remove('is-orbiting');
+      try {
+        if (hudCanvas.hasPointerCapture(e.pointerId)) hudCanvas.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+
+      if (!dragged && !wasHold) {
+        const alt = downBtn === 2;
+        const hit = this.pickAtClientPos(e.clientX, e.clientY);
+        if (hit.hit && hit.inst >= 0) {
+          this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
+        } else if (this.activeTool === 'nop' && alt) {
+          this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
+        } else {
+          this.hud.weapons.fire(this.activeTool, hit.pos, { alt });
+          this.audio.sendChamber({ type: 'weaponFire', weapon: WEAPON_DEFS[this.activeTool].idx, param: 96, alt });
+        }
+      }
+    };
+
+    hudCanvas.addEventListener('pointerup', endPointer);
+    hudCanvas.addEventListener('pointercancel', endPointer);
+    hudCanvas.addEventListener('pointerleave', () => {
+      this.stopHoldBeam();
+      this.hud.setCursor(-100, -100, false);
+      this.hoverHit = null;
+      this.hud.setState({ hoverHit: null });
+      this.audio.sendChamber({ type: 'hover', inst: -1 });
+    });
+    hudCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    hudCanvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this.audio.unlock();
+      void this.bootAudioAndPlay().catch(() => {});
+
+      const hit = this.pointerLocked
+        ? this.pickCenterCrosshair()
+        : this.pickAtClientPos(e.clientX, e.clientY);
+      if (hit.hit && hit.inst >= 0 && !e.ctrlKey && !e.metaKey) {
+        const paramSlot = e.altKey ? 3 : e.shiftKey ? 2 : 1;
+        const step = e.deltaY < 0 ? 8 : -8;
+        const alt = step < 0;
+        const res = scrubInstructionParam(this.tape, hit.inst, paramSlot, step);
+        this.weaponMod.stretchBias = clamp(this.weaponMod.stretchBias + (alt ? -0.10 : 0.10), -1.0, 1.0);
+        this.writeInst = hit.inst;
+        this.writeFlash = 0.72;
+        this.hud.weapons.fire('stretch', hit.pos, { alt, scrubOnly: true });
+        this.renderer.triggerWeaponReaction({ inst: hit.inst, weaponIdx: 3, hitPos: hit.pos });
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 3, param: res.value, alt });
+        this.syncTapeEverywhere({ forceAudio: false, pulse: 0.35 });
+      } else if (this.cam.mode !== 'fps') {
+        this.cam.dist = clamp(this.cam.dist + (e.deltaY > 0 ? 0.36 : -0.36), 1.8, 12.5);
+        this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+        this.pushAudioState(false, 0);
+      }
+    }, { passive: false });
+  }
+
+  setupKeyboard() {
+    window.addEventListener('keydown', async (e) => {
+      // Space is strictly JUMP ONLY (never scrolls, never clicks buttons, never rerandomises!)
+      if (e.code === 'Space') {
+        e.preventDefault();
+        this.keys.add('Space');
+        return;
+      }
+
+      // Desktop: hit Escape in screen to toggle mouse look (pointer lock)!
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        const hudCanvas = document.getElementById('hud-canvas');
+        if (document.pointerLockElement === hudCanvas) {
+          document.exitPointerLock?.();
+        } else if (performance.now() - this.lastPointerUnlockMs > 240) {
+          if (this.cam.mode !== 'fps') this.toggleCameraMode();
+          this.audio.unlock();
+          void this.bootAudioAndPlay().catch(() => {});
+          hudCanvas.requestPointerLock?.();
+        }
+        return;
+      }
+
+      this.keys.add(e.code);
+
+      if (e.code === 'KeyP') {
+        e.preventDefault();
+        await this.bootAudioAndPlay().catch(() => {});
+        if (this.audio.ready) {
+          this.playing = !this.playing;
+          const bpm = this.coupled.frame.bpm;
+          this.audio.sendHaecceity({ type: 'transport', playing: this.playing, bpm });
+          this.audio.sendChamber({ type: 'transport', playing: this.playing, bpm });
+        }
+      } else if (e.code === 'KeyF') {
+        this.toggleCameraMode();
+      } else if (e.code === 'KeyL') {
+        const hudCanvas = document.getElementById('hud-canvas');
+        if (document.pointerLockElement === hudCanvas) document.exitPointerLock?.();
+        else {
+          if (this.cam.mode !== 'fps') this.toggleCameraMode();
+          hudCanvas.requestPointerLock?.();
+        }
+      } else if (e.key >= '1' && e.key <= '6') {
+        const tool = PATCH_TOOLS[Number(e.key) - 1];
+        if (tool) this.selectTool(tool.id);
+      } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+        const n = this.renderer.manifest?.backgrounds?.length || 51;
+        this.bgCycleIdx = (this.bgCycleIdx + (e.code === 'BracketRight' ? 1 : n - 1) + n) % n;
+        this.renderer.setVisualConfig({ bgMode: this.bgCycleIdx });
+      } else if (e.code === 'KeyN' || e.code === 'KeyM') {
+        const n = FG_FIELD_NAMES.length;
+        this.fgCycleIdx = (this.fgCycleIdx + (e.code === 'KeyM' ? 1 : n - 1) + n) % n;
+        this.renderer.setVisualConfig({ fgMode: FG_FIELD_NAMES[this.fgCycleIdx] });
+        this.renderer.resetSimulations();
+      } else if (e.code === 'Semicolon' || e.code === 'Quote') {
+        const n = this.renderer.manifest?.glitches?.length || 40;
+        this.glCycleIdx = (this.glCycleIdx + (e.code === 'Quote' ? 1 : n - 1) + n) % n;
+        this.renderer.setVisualConfig({ glitchMode: this.glCycleIdx });
+      } else if (e.code === 'Comma' || e.code === 'Period') {
+        const n = GENRE_BIN_PROJECTS.length;
+        this.projCycleIdx = (this.projCycleIdx + (e.code === 'Period' ? 1 : n - 1) + n) % n;
+        this.soundCfg.projectId = GENRE_BIN_PROJECTS[this.projCycleIdx].id;
+        this.scene = createSceneWithOverrides(Math.floor(Math.random() * 0x10000), { projectId: this.soundCfg.projectId });
+        this.currentSector.scene = this.scene;
+        this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.65 });
+      } else if (e.code === 'KeyK') {
+        this.soundCfg.kitIndex = ((this.soundCfg.kitIndex ?? -1) + 1) % 12;
+        this.syncTapeEverywhere({ forceAudio: true });
+      } else if (e.code === 'KeyJ') {
+        this.soundCfg.kickRecipe = ((this.soundCfg.kickRecipe ?? -1) + 1) % 8;
+        this.syncTapeEverywhere({ forceAudio: true });
+      } else if (e.code === 'KeyZ') {
+        this.undoMutation();
+      } else if (e.code === 'KeyE') {
+        this.autoErode = !this.autoErode;
+        this.audio.sendChamber({ type: 'erodeConfig', enabled: this.autoErode });
+      } else if (e.code === 'KeyG') {
+        const next = this.renderer.visualCfg.glitchLayer === 'off' ? 'skybox' : 'off';
+        this.renderer.setVisualConfig({ glitchLayer: next });
+      } else if (e.code === 'KeyR') {
+        this.rerollHaecceityScene();
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+    });
+  }
+
+  onAudioWrite(ev) {
+    if (!this.autoErode || !this.playing) return;
+    const res = applyAudioErosion(this.tape, ev.hottestInst, ev.centroid, ev.energy);
+    if (!res) return;
+    this.writeInst = res.inst;
+    this.writeFlash = 0.95;
+
+    const hotRay = this.chamber.rays[ev.hottestLine];
+    if (hotRay?.hit) {
+      this.hud.triggerWriteRing(hotRay.pos);
+      this.renderer.triggerWeaponReaction({ inst: res.inst, weaponIdx: 3, hitPos: hotRay.pos });
+    }
+    this.syncTapeEverywhere({ forceAudio: false, pulse: 0.45 });
+  }
+
+  updateCameraKeyboard(dt) {
+    let moved = false;
+    this.moveSpeed = 0;
+
+    if (this.cam.mode === 'fps') {
+      const keyFwd = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0)
+                   - (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+      const keyStrafe = (this.keys.has('KeyD') ? 1 : 0)
+                      - (this.keys.has('KeyA') ? 1 : 0);
+      const fwd = clamp(keyFwd + this.touchMove.fwd, -1, 1);
+      const strafe = clamp(keyStrafe + this.touchMove.strafe, -1, 1);
+      if (this.keys.has('ArrowLeft')) { this.cam.yaw -= 1.8 * dt; moved = true; }
+      if (this.keys.has('ArrowRight')) { this.cam.yaw += 1.8 * dt; moved = true; }
+      const jump = this.keys.has('Space') || this.touchMove.jump;
+      const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      const fly = (this.keys.has('KeyU') ? 1 : 0) - (this.keys.has('KeyQ') ? 1 : 0);
+
+      const prevX = this.cam.pos[0], prevY = this.cam.pos[1], prevZ = this.cam.pos[2];
+      const phys = stepFpsPlayer(this.tape, this.cam, { fwd, strafe, jump, sprint, fly }, dt, this.sectorOrigin, this.getNeighborRef());
+      const horizDist = Math.hypot(this.cam.pos[0] - prevX, this.cam.pos[2] - prevZ);
+      const stepDist = Math.hypot(horizDist, this.cam.pos[1] - prevY);
+      this.moveSpeed = stepDist / Math.max(0.004, dt);
+
+      if (phys.grounded && horizDist > 0.001) {
+        this.walkDistAccum += horizDist;
+        const stride = sprint ? 0.85 : 1.05;
+        if (this.walkDistAccum >= stride) {
+          this.walkDistAccum -= stride;
+          this.footSide = -this.footSide;
+          if (this.audioConfigured && this.playing) {
+            this.audio.sendChamber({ type: 'footstep', mat: phys.footMat, side: this.footSide, sprint });
+          }
+        }
+      }
+      if (stepDist > 0.001) moved = true;
+
+      this.checkSectorTransition();
+    } else {
+      const speed = 0.045;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) {
+        this.cam.dist = clamp(this.cam.dist - speed * 1.4, 1.8, 12.5); moved = true;
+      }
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) {
+        this.cam.dist = clamp(this.cam.dist + speed * 1.4, 1.8, 12.5); moved = true;
+      }
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) {
+        this.cam.yaw -= 0.025; moved = true;
+      }
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) {
+        this.cam.yaw += 0.025; moved = true;
+      }
+    }
+
+    if (moved) {
+      const now = performance.now();
+      if (now - this.lastProbeMs > 36) {
+        this.lastProbeMs = now;
+        this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+        this.coupled = this.computeBlendedCoupled();
+        this.renderer.setVisual(this.coupled.frame.visual, this.coupled.x, this.coupled.y);
+        this.pushAudioState(false, 0);
+        if (this.cam.mode === 'fps' && this.pointerLocked) this.pickCenterCrosshair();
+      }
+    }
+  }
+
+  startLoop() {
+    const tick = () => {
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.004, (now - this.lastFrameMs) / 1000));
+      this.lastFrameMs = now;
+
+      if (this.weaponMod.xorSurge > 0.005) {
+        this.weaponMod.xorSurge = Math.max(0, this.weaponMod.xorSurge - dt * 0.36);
+      }
+
+      this.updateHoldBeam(dt);
+      this.updateCameraKeyboard(dt);
+
+      const activeHover = this.hoverHit?.hit ? this.hoverHit.inst : -1;
+      this.renderer.setHighlights({
+        hoverInst: activeHover,
+        writeInst: this.writeInst,
+        writeFlash: this.writeFlash,
+        driftInst: -1,
+      });
+      this.writeFlash *= 0.89;
+
+      const { weaponState, beamState } = this.hud.stepWeaponsAndGetUniforms(this.cam, this.tape, dt, {
+        moveSpeed: this.moveSpeed,
+        velY: this.cam.velY || 0,
+      });
+      this.renderer.setWeaponRenderState(weaponState, beamState);
+      this.renderer.render(this.cam);
+      this.hud.render(this.cam);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  new HaecceitySdfApp();
+});

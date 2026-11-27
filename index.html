@@ -138,7 +138,7 @@
       text-shadow: 0 0 10px rgba(77, 242, 255, 0.6);
     }
 
-    /* Tools: an indented sub menu that opens on hover, focus or tap */
+    /* Engine / Haecceity: an indented sub menu tree that opens on hover, focus or tap */
     .submenu {
       max-height: 0;
       opacity: 0;
@@ -151,6 +151,15 @@
     .menu-group.open .submenu {
       max-height: 240px;
       opacity: 1;
+    }
+
+    .menu-group:hover > .menu-item,
+    .menu-group:focus-within > .menu-item,
+    .menu-group.open > .menu-item {
+      border-left: 2px solid var(--phosphor-cyan);
+      background: linear-gradient(90deg, rgba(77, 242, 255, 0.08) 0%, transparent 100%);
+      color: #ffffff;
+      text-shadow: 0 0 10px rgba(77, 242, 255, 0.6);
     }
 
     .btn-action {
@@ -289,9 +298,19 @@
         </h1>
 
         <div class="dropdown-menu flex flex-col gap-1.5 mt-4 ml-1">
-          <a href="haecceity/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="engine" data-hover-label="haecceity" data-action="engine">
-            <span class="text-neutral-600 mr-2">[01]</span><span class="item-text">engine</span>
-          </a>
+          <div class="menu-group" data-group="engine">
+            <div class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="engine" data-hover-label="haecceity" data-action="engine" tabindex="0" role="button" aria-expanded="false">
+              <span class="text-neutral-600 mr-2">[01]</span><span class="item-text">engine</span>
+            </div>
+            <div class="submenu flex flex-col gap-1.5 ml-6 pt-1.5">
+              <a href="haecceity/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="DAW" data-action="haecceity-daw">
+                <span class="text-neutral-600 mr-2">[01.1]</span><span class="item-text">DAW</span>
+              </a>
+              <a href="haecceity-sdf/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="SDF" data-action="haecceity-sdf">
+                <span class="text-neutral-600 mr-2">[01.2]</span><span class="item-text">SDF</span>
+              </a>
+            </div>
+          </div>
           <a href="https://disorientor.bandcamp.com" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="output" data-hover-label="bandcamp" data-action="output">
             <span class="text-neutral-600 mr-2">[02]</span><span class="item-text">output</span>
           </a>
@@ -1668,6 +1687,7 @@
         const baseLabel = item.getAttribute('data-label');
         const hoverLabel = item.getAttribute('data-hover-label') || baseLabel;
         const textSpan = item.querySelector('.item-text');
+        const isGroupHeader = item.parentElement && item.parentElement.classList.contains('menu-group') && item.getAttribute('role') === 'button';
 
         item.addEventListener('mouseenter', () => {
           soundEngine.playRelayClick(false, 0.4);
@@ -1675,22 +1695,53 @@
         });
 
         item.addEventListener('mouseleave', () => {
+          if (isGroupHeader && (item.parentElement.matches(':hover') || item.parentElement.classList.contains('open'))) return;
           scrambleTo(item, textSpan, baseLabel);
         });
 
         item.addEventListener('focus', () => scrambleTo(item, textSpan, hoverLabel));
-        item.addEventListener('blur', () => scrambleTo(item, textSpan, baseLabel));
+        item.addEventListener('blur', () => {
+          if (isGroupHeader && (item.parentElement.matches(':focus-within') || item.parentElement.classList.contains('open'))) return;
+          scrambleTo(item, textSpan, baseLabel);
+        });
 
         item.addEventListener('click', (e) => {
           e.stopPropagation();
           if (item.matches('a[href]')) return; // navigation: the link handler below silences the page
           soundEngine.playRelayClick(true);
           soundEngine.playDegaussThump();
-
-          // Let anchors follow their destination on this first click, including
-          // the browser's normal keyboard and modified-click behavior.
         });
       });
+
+      // Engine / Haecceity tree: keep parent showing "haecceity" while browsing DAW / SDF, and allow tap/keyboard toggle
+      const engineGroup = document.querySelector('#ui-layer .menu-group[data-group="engine"]');
+      const engineTrigger = engineGroup && engineGroup.querySelector('.menu-item[data-action="engine"]');
+      if (engineGroup && engineTrigger) {
+        const engineSpan = engineTrigger.querySelector('.item-text');
+        const baseLabel = engineTrigger.getAttribute('data-label');
+        const hoverLabel = engineTrigger.getAttribute('data-hover-label') || baseLabel;
+        const syncEngineLabel = (active) => {
+          scrambleTo(engineTrigger, engineSpan, active ? hoverLabel : baseLabel);
+        };
+        engineGroup.addEventListener('mouseenter', () => syncEngineLabel(true));
+        engineGroup.addEventListener('mouseleave', () => {
+          if (!engineGroup.classList.contains('open')) syncEngineLabel(false);
+        });
+        engineGroup.addEventListener('focusout', (e) => {
+          if (!engineGroup.contains(e.relatedTarget) && !engineGroup.classList.contains('open')) {
+            syncEngineLabel(false);
+          }
+        });
+        const toggleEngine = () => {
+          const open = engineGroup.classList.toggle('open');
+          engineTrigger.setAttribute('aria-expanded', open);
+          syncEngineLabel(open || engineGroup.matches(':hover'));
+        };
+        engineTrigger.addEventListener('click', toggleEngine);
+        engineTrigger.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleEngine(); }
+        });
+      }
 
       // Any link that leaves this tab ends the homepage sound straight away, not when the next page finishes loading.
       document.addEventListener('click', (e) => {

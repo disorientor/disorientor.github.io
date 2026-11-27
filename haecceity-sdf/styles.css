@@ -1,0 +1,171 @@
+@font-face {
+  font-family: 'Departure Mono';
+  src: url('../haecceity/assets/DepartureMono-Regular.otf') format('opentype');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000000;
+  color: #e4eeeb;
+  font-family: 'Departure Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  -webkit-font-smoothing: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#gl-canvas,
+#hud-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+}
+
+#gl-canvas {
+  z-index: 0;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+
+#hud-canvas {
+  z-index: 1;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+#hud-canvas.is-orbiting {
+  cursor: grabbing;
+}
+
+/* Minimal top-right Haecceity reroll trigger */
+.haecceity-btn {
+  position: fixed;
+  top: 14px;
+  right: 18px;
+  z-index: 14;
+  font-family: 'Departure Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  font-size: 17px;
+  letter-spacing: 0.02em;
+  color: #e4eeeb;
+  background: transparent;
+  border: none;
+  padding: 5px 10px;
+  cursor: pointer;
+  text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.94);
+  transition: background-color 0.12s ease, transform 0.08s ease, color 0.12s ease;
+}
+
+.haecceity-btn:hover {
+  background: rgba(0, 0, 0, 0.42);
+  color: #3ad8e8;
+}
+
+.haecceity-btn:active {
+  transform: scale(0.97);
+  color: #ece535;
+}
+
+.haecceity-btn:focus {
+  outline: none;
+}
+
+/* Transparent Mobile Touch Controls (strictly hidden on desktop) */
+.mobile-controls {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .mobile-controls {
+    display: block;
+  }
+}
+
+.touch-pad {
+  position: fixed;
+  left: 20px;
+  bottom: 24px;
+  width: 116px;
+  height: 116px;
+  border-radius: 50%;
+  border: 1px solid rgba(228, 238, 235, 0.28);
+  background: rgba(6, 10, 14, 0.16);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 42px;
+  height: 42px;
+  margin-left: -21px;
+  margin-top: -21px;
+  border-radius: 50%;
+  border: 1px solid rgba(58, 216, 232, 0.55);
+  background: rgba(58, 216, 232, 0.16);
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+}
+
+.touch-actions {
+  position: fixed;
+  right: 18px;
+  bottom: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, 58px);
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.touch-btn {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  border: 1px solid rgba(228, 238, 235, 0.28);
+  background: rgba(6, 10, 14, 0.18);
+  color: rgba(228, 238, 235, 0.68);
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.touch-btn:active,
+.touch-btn.is-active {
+  background: rgba(58, 216, 232, 0.26);
+  border-color: rgba(58, 216, 232, 0.78);
+  color: #ffffff;
+}
+
+.touch-btn-fire {
+  border-color: rgba(58, 216, 232, 0.45);
+}
+
+.touch-btn:focus {
+  outline: none;
+}

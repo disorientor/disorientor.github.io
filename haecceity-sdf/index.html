@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>haecceity // sdf</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="gl-canvas" aria-hidden="true"></canvas>
+  <canvas id="hud-canvas"></canvas>
+
+  <!-- Minimal top-right Haecceity reroll trigger (matches haecceity web; same action as pressing R) -->
+  <button type="button" id="haecceity-btn" class="haecceity-btn" title="Rerandomise [R]">haecceity//sdf</button>
+
+  <!-- Transparent touch controls (visible ONLY on mobile / coarse-pointer touchscreens) -->
+  <div id="mobile-controls" class="mobile-controls" aria-label="Touch Controls">
+    <div id="touch-move-pad" class="touch-pad" aria-label="Move">
+      <div id="touch-move-knob" class="touch-knob"></div>
+    </div>
+    <div class="touch-actions">
+      <button type="button" id="touch-weapon" class="touch-btn" aria-label="Cycle weapon">WPN</button>
+      <button type="button" id="touch-jump" class="touch-btn" aria-label="Jump">JMP</button>
+      <button type="button" id="touch-alt" class="touch-btn" aria-label="Alt fire">ALT</button>
+      <button type="button" id="touch-fire" class="touch-btn touch-btn-fire" aria-label="Fire">FIRE</button>
+    </div>
+  </div>
+
+  <script type="module" src="./src/ui/app.js"></script>
+</body>
+</html>
