@@ -169,3 +169,190 @@ body {
 .touch-btn:focus {
   outline: none;
 }
+
+/* Hidden Tab-Toggleable Studio DAW Console (strictly 0 pixels until Tab is pressed) */
+.daw-console {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px;
+  pointer-events: none;
+}
+
+.daw-console.is-open {
+  display: flex;
+}
+
+.daw-panel {
+  width: min(980px, 96vw);
+  max-height: 82vh;
+  overflow-y: auto;
+  background: rgba(5, 8, 12, 0.86);
+  border: 1px solid rgba(58, 216, 232, 0.42);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: auto;
+  box-shadow: 0 12px 42px rgba(0, 0, 0, 0.72);
+}
+
+.daw-bar,
+.daw-spatial-btns,
+.daw-scene-pads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.daw-mid {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 12px;
+}
+
+.daw-bot {
+  display: grid;
+  grid-template-columns: 1fr 270px;
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .daw-mid,
+  .daw-bot {
+    grid-template-columns: 1fr;
+  }
+}
+
+.daw-section {
+  border: 1px solid rgba(228, 238, 235, 0.14);
+  background: rgba(10, 15, 20, 0.52);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.daw-sec-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.daw-sec-title {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: rgba(228, 238, 235, 0.65);
+}
+
+.daw-btn {
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: #e4eeeb;
+  background: rgba(18, 26, 34, 0.85);
+  border: 1px solid rgba(228, 238, 235, 0.24);
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.daw-btn:hover {
+  border-color: rgba(58, 216, 232, 0.75);
+  color: #3ad8e8;
+}
+
+.daw-btn.is-on {
+  background: rgba(58, 216, 232, 0.22);
+  border-color: #3ad8e8;
+  color: #ffffff;
+}
+
+.daw-btn.is-warn {
+  background: rgba(236, 229, 53, 0.22);
+  border-color: #ece535;
+  color: #ece535;
+}
+
+.daw-btn.is-rec {
+  background: rgba(255, 58, 58, 0.28);
+  border-color: #ff4a4a;
+  color: #ffffff;
+}
+
+.daw-btn.is-queued {
+  border-color: #ece535;
+  color: #ece535;
+}
+
+.daw-mini {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
+.daw-stem-row {
+  display: grid;
+  grid-template-columns: 46px 1fr 24px 24px;
+  gap: 6px;
+  align-items: center;
+}
+
+.daw-stem-lbl,
+.daw-lane-lbl {
+  font-size: 10px;
+  color: rgba(228, 238, 235, 0.78);
+}
+
+.daw-slider {
+  width: 100%;
+  accent-color: #3ad8e8;
+  cursor: pointer;
+}
+
+.daw-step-row {
+  display: grid;
+  grid-template-columns: 32px repeat(16, 1fr);
+  gap: 3px;
+  align-items: center;
+}
+
+.daw-cell {
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(228, 238, 235, 0.16);
+  background: rgba(14, 20, 26, 0.72);
+  cursor: pointer;
+}
+
+.daw-cell.is-beat {
+  border-color: rgba(228, 238, 235, 0.30);
+}
+
+.daw-cell.is-active {
+  background: rgba(58, 216, 232, 0.45);
+  border-color: rgba(58, 216, 232, 0.85);
+}
+
+.daw-cell.is-accent {
+  background: rgba(236, 229, 53, 0.65);
+  border-color: #ece535;
+}
+
+.daw-cell.is-now {
+  box-shadow: inset 0 0 0 2px #ffffff;
+}
+
+.daw-scene-btn {
+  min-width: 44px;
+  text-align: center;
+}
+
+.daw-scene-btn.is-filled {
+  border-color: rgba(58, 216, 232, 0.55);
+}

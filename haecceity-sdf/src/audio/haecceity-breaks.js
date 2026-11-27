@@ -494,12 +494,12 @@ export function applyHaecceityBreakToFrame(frame, breakDef, combatState = null) 
     out.kitIndex = activeBreak.kits[Math.abs(frame.kitIndex | 0) % activeBreak.kits.length];
   }
 
-  // Clock-Leech threat: forces IDM stutter / glitch ratchet
-  if (leechThreat > 0.15) {
+  // Clock-Leech threat: forces IDM stutter/ratchet when close (without adding constant static fuzz!)
+  if (leechThreat > 0.45) {
+    const lt = clamp((leechThreat - 0.45) / 0.55, 0, 1);
     out.idm.model = 2; // Ratchet / Cut
-    out.idm.wet = clamp(Math.max(out.idm.wet || 0, 0.65 + leechThreat * 0.32), 0, 1);
-    out.idm.amount = clamp(Math.max(out.idm.amount || 0, 0.55 + leechThreat * 0.40), 0, 1);
-    out.glitch.wet = clamp(Math.max(out.glitch.wet || 0, leechThreat * 0.62), 0, 0.88);
+    out.idm.wet = clamp(Math.max(out.idm.wet || 0, 0.72 + lt * 0.24), 0, 1);
+    out.idm.amount = clamp(Math.max(out.idm.amount || 0, 0.58 + lt * 0.32), 0, 1);
   }
 
   // Tape-Worm threat: drags BPM down + darkens ambient filter + adds slight chop&screw slump

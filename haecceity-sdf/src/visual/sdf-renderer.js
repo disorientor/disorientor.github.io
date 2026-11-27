@@ -125,6 +125,13 @@ uniform vec4 u_padPos[2];     // xyz = world pos, w = radius
 uniform vec4 u_shockwave;     // xz = center, y = radius, w = intensity (0..1)
 uniform vec4 u_beacon;        // xz = world center, y = active (0/1), w = pulse
 
+// Spatial DAW uniforms (3D 16-Step Sequencer Arc + 3D Automation Path Looper)
+uniform vec4 u_stepRingOrigin; // xyz = anchor (floorH), w = active (0/1)
+uniform vec4 u_stepRingMeta;   // x = yaw, y = currentStep (0..15), z = radius
+uniform float u_stepHeights[16];
+uniform vec4 u_pathOrb;        // xyz = orb pos, w = mode (0=off, 1=rec, 2=play)
+uniform vec4 u_pathNodes[8];   // xyz = spline node pos, w = active
+
 uniform vec3 u_colBg;
 uniform vec3 u_colMain;
 uniform vec3 u_colAccent;
@@ -1053,6 +1060,48 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
+  // 7. Spatial DAW: 3D 16-Step Sequencer Arc (cheap radial shell early-out)
+  if (u_stepRingOrigin.w > 0.5) {
+    vec3 rq = worldP - u_stepRingOrigin.xyz;
+    float rDist = abs(length(rq.xz) - u_stepRingMeta.z) - 0.35;
+    float yDist = abs(rq.y - 0.95) - 1.25;
+    if (max(rDist, yDist) < bestD) {
+      float curS = u_stepRingMeta.y;
+      for (int s = 0; s < 16; s++) {
+        float u = float(s) / 15.0;
+        float ang = u_stepRingMeta.x + (u - 0.5) * 3.7070793;
+        vec3 pPos = u_stepRingOrigin.xyz + vec3(sin(ang) * u_stepRingMeta.z, u_stepHeights[s] * 0.5, -cos(ang) * u_stepRingMeta.z);
+        vec3 pq = worldP - pPos;
+        vec3 b = abs(pq) - vec3(0.11, u_stepHeights[s] * 0.5, 0.11);
+        float dPil = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.02;
+        if (dPil < bestD) {
+          bestD = dPil;
+          bestId = -30 - s;
+          bestMat = (abs(float(s) - curS) < 0.5) ? 29 : 28;
+        }
+      }
+    }
+  }
+
+  // 8. Spatial DAW: 3D Automation Path Looper (Playhead Orb + 8 Spline Markers)
+  if (u_pathOrb.w > 0.5) {
+    float dOrb = length(worldP - u_pathOrb.xyz) - 0.24;
+    if (dOrb < bestD) {
+      bestD = dOrb;
+      bestId = -50;
+      bestMat = 30;
+    }
+    for (int n = 0; n < 8; n++) {
+      if (u_pathNodes[n].w <= 0.5) continue;
+      float dN = length(worldP - u_pathNodes[n].xyz) - 0.085;
+      if (dN < bestD) {
+        bestD = dN;
+        bestId = -51;
+        bestMat = 30;
+      }
+    }
+  }
+
   return vec3(bestD, float(bestId), float(bestMat));
 }
 
@@ -1272,6 +1321,16 @@ void main() {
     } else if (mat == 27) {
       // Expanding Jumpable Shockwave Ring
       lit = mix(vec3(1.0, 0.28, 0.16), vec3(1.0, 0.95, 0.62), 0.45 + 0.55 * rim) * (1.35 + u_shockwave.w * 1.2);
+    } else if (mat == 28 || mat == 29) {
+      // Spatial DAW 16-Step Sequencer Pillars (29 = active playhead step!)
+      vec3 pCol = (mat == 29) ? vec3(0.98, 0.94, 0.28) : vec3(0.24, 0.88, 0.96);
+      float bars = 0.65 + 0.35 * sin(p.y * 28.0);
+      lit = mix(vec3(0.06, 0.10, 0.12), pCol, 0.55 + rim * 0.45) * (0.45 + diff1 * 0.9) * ao;
+      lit += pCol * (mat == 29 ? 1.15 : 0.38) * bars;
+    } else if (mat == 30) {
+      // Spatial DAW 3D Automation Path Orb & Spline Nodes
+      vec3 orbCol = (u_pathOrb.w < 1.5) ? vec3(1.0, 0.22, 0.24) : vec3(0.32, 0.98, 0.72);
+      lit = orbCol * (1.1 + rim * 1.1 + u_kickEnv * 0.5);
     }
 
     if (u_sectorPulse > 0.01 && inst >= 0) {
@@ -1461,6 +1520,12 @@ export class SdfHaecceityRenderer {
     this.padPos = new Float32Array(8);
     this.shockwaveVec = new Float32Array(4);
     this.beaconVec = new Float32Array(4);
+
+    this.stepRingOriginVec = new Float32Array(4);
+    this.stepRingMetaVec = new Float32Array(4);
+    this.stepHeightsArr = new Float32Array(16);
+    this.pathOrbVec = new Float32Array(4);
+    this.pathNodesArr = new Float32Array(32);
 
     this.state = {
       x: 0.5,
@@ -1734,6 +1799,14 @@ export class SdfHaecceityRenderer {
     if (beaconVec) this.beaconVec.set(beaconVec);
   }
 
+  setDawVisuals(stepRingOrigin, stepRingMeta, stepHeights, pathOrb, pathNodes) {
+    if (stepRingOrigin) this.stepRingOriginVec.set(stepRingOrigin);
+    if (stepRingMeta) this.stepRingMetaVec.set(stepRingMeta);
+    if (stepHeights) this.stepHeightsArr.set(stepHeights);
+    if (pathOrb) this.pathOrbVec.set(pathOrb);
+    if (pathNodes) this.pathNodesArr.set(pathNodes);
+  }
+
   setVisual(visual, x, y) {
     this.state.visual = visual;
     this.state.x = x;
@@ -1978,6 +2051,15 @@ export class SdfHaecceityRenderer {
     if (padLoc) gl.uniform4fv(padLoc, this.padPos);
     this.setUniform(this.sdfProg, 'u_shockwave', this.shockwaveVec);
     this.setUniform(this.sdfProg, 'u_beacon', this.beaconVec);
+
+    // Bind Spatial DAW uniforms (3D 16-Step Sequencer Arc + Automation Path Looper)
+    this.setUniform(this.sdfProg, 'u_stepRingOrigin', this.stepRingOriginVec);
+    this.setUniform(this.sdfProg, 'u_stepRingMeta', this.stepRingMetaVec);
+    const shLoc = this.uLoc(this.sdfProg, 'u_stepHeights');
+    if (shLoc) gl.uniform1fv(shLoc, this.stepHeightsArr);
+    this.setUniform(this.sdfProg, 'u_pathOrb', this.pathOrbVec);
+    const pnLoc = this.uLoc(this.sdfProg, 'u_pathNodes');
+    if (pnLoc) gl.uniform4fv(pnLoc, this.pathNodesArr);
 
     this.setUniform(this.sdfProg, 'u_colBg', pal.a);
     this.setUniform(this.sdfProg, 'u_colMain', pal.b);

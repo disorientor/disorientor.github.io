@@ -1,0 +1,111 @@
+/**
+ * Lossless 16-bit PCM Stereo WAV Recorder (`wav-recorder.js`)
+ *
+ * Captures raw stereo Float32 chunks posted directly from the AudioWorklet render quantum
+ * and encodes a standard RIFF WAVE (.wav) Blob with zero codec loss.
+ */
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export function encodeWavStereo(leftChunks, rightChunks, sampleRate = 48000) {
+  let totalFrames = 0;
+  for (let i = 0; i < leftChunks.length; i++) {
+    totalFrames += leftChunks[i].length;
+  }
+
+  const numChannels = 2;
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const dataBytes = totalFrames * blockAlign;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+
+  const writeStr = (off, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true);  // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate >>> 0, true);
+  view.setUint32(28, (sampleRate * blockAlign) >>> 0, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true); // 16-bit
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let off = 44;
+  for (let c = 0; c < leftChunks.length; c++) {
+    const chL = leftChunks[c];
+    const chR = rightChunks[c] || chL;
+    for (let i = 0; i < chL.length; i++) {
+      const l = clamp(chL[i], -1, 1);
+      const r = clamp(chR[i], -1, 1);
+      view.setInt16(off, l < 0 ? Math.round(l * 32768) : Math.round(l * 32767), true);
+      view.setInt16(off + 2, r < 0 ? Math.round(r * 32768) : Math.round(r * 32767), true);
+      off += 4;
+    }
+  }
+
+  return new Uint8Array(buf);
+}
+
+export class WavRecorder {
+  constructor() {
+    this.recording = false;
+    this.sampleRate = 48000;
+    this.leftChunks = [];
+    this.rightChunks = [];
+    this.totalFrames = 0;
+  }
+
+  start(sampleRate = 48000) {
+    this.sampleRate = sampleRate || 48000;
+    this.leftChunks = [];
+    this.rightChunks = [];
+    this.totalFrames = 0;
+    this.recording = true;
+  }
+
+  pushChunk(l, r) {
+    if (!this.recording || !l || !l.length) return;
+    this.leftChunks.push(l instanceof Float32Array ? l : new Float32Array(l));
+    this.rightChunks.push(r instanceof Float32Array ? r : new Float32Array(r || l));
+    this.totalFrames += l.length;
+  }
+
+  getDurationSec() {
+    return this.totalFrames / Math.max(1, this.sampleRate);
+  }
+
+  stopAndEncode() {
+    this.recording = false;
+    if (this.totalFrames === 0) return null;
+    const bytes = encodeWavStereo(this.leftChunks, this.rightChunks, this.sampleRate);
+    this.leftChunks = [];
+    this.rightChunks = [];
+    this.totalFrames = 0;
+    return bytes;
+  }
+
+  triggerDownload(bytes, prefix = 'haecceity-sdf') {
+    if (!bytes || typeof document === 'undefined' || typeof Blob === 'undefined') return false;
+    const blob = new Blob([bytes], { type: 'audio/wav' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    a.href = url;
+    a.download = `${prefix}-${stamp}.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    return true;
+  }
+}

@@ -8,6 +8,8 @@ import { createScene } from '../../haecceity/src/xy-allocator.js';
 import { textToPhonemes } from '../../haecceity/src/audio/mumble.js';
 import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpiler.js';
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../src/audio/haecceity-breaks.js';
+import { WavRecorder } from '../src/audio/wav-recorder.js';
+import { DawEngine } from '../src/daw/daw-engine.js';
 import { ENEMY_TYPE, WorldEntityManager, isConvergenceSector } from '../src/game/world-entities.js';
 import {
   CHAMBER_PRESETS,
@@ -368,3 +370,49 @@ assert.equal(wem.activeEntities.length, 5, 'Boss sector spawns Core + 4 Stem Lim
 assert.equal(wem.activeEntities[0].type, ENEMY_TYPE.BOSS_CORE);
 assert.equal(wem.activeEntities[1].type, ENEMY_TYPE.BOSS_LIMB);
 console.log('   PASS: 16 Haecceity breaks, SDF enemies, weapon reactions, jump pads, sky beacons, and Boss limbs verified.');
+
+console.log('7. Testing Studio DAW Engine (BPM Lock, Stem Mixer, 16-Step Grid, Scene Banks, 3D Step Ring, Path Looper) & WAV Recorder...');
+const daw = new DawEngine();
+daw.setBpmLock(174);
+daw.toggleStepCell('kick', 3);
+const dawFrame = daw.applyDawToFrame(bFrame);
+assert.equal(dawFrame.bpm, 174, 'BPM Lock must pin frame BPM');
+assert.equal(dawFrame.kickPattern[3], 2, 'Step grid kick edit must apply to frame');
+
+// Stem mixer solo/mute check
+daw.toggleStemSolo('kick');
+const soloMix = daw.getEffectiveMixGains();
+assert.ok(soloMix.haecceity.kickGain > 0.5 && soloMix.haecceity.drumGain === 0 && soloMix.chamber.chamberGain === 0, 'Solo kick must silence other stems');
+daw.toggleStemSolo('kick');
+
+// Scene bank save & quantized recall check
+assert.ok(daw.saveScene(0, { tape: testTape, seed16: 0xdead, archetype: 0, breakCycleIdx: 1 }));
+daw.queueScene(0);
+assert.equal(daw.queuedSceneSlot, 0);
+let recalledSlot = -1;
+for (let i = 0; i < 40; i++) {
+  daw.update(0.05, true, CHAMBER_PRESETS[0].fps, { mutShift: 0 }, {
+    onBarQuantizedScene: (slot) => { recalledSlot = slot; },
+  });
+}
+assert.equal(recalledSlot, 0, 'Queued scene must fire on bar boundary');
+
+// Spatial DAW: 3D Step Ring & Path Looper
+assert.equal(daw.toggleStepRing(CHAMBER_PRESETS[0].fps, -1.5625), true);
+daw.editStepPillar(4, 'carve');
+assert.equal(daw.stepOverrides.snare[4], 0, 'Carving step pillar must mute step');
+assert.equal(daw.togglePathLooper(CHAMBER_PRESETS[0].fps, { mutShift: 1 }), 'recording');
+daw.update(0.2, true, CHAMBER_PRESETS[0].fps, { mutShift: 2 });
+assert.equal(daw.togglePathLooper(CHAMBER_PRESETS[0].fps, { mutShift: 2 }), 'playing');
+const lpTick = daw.update(0.1, true, CHAMBER_PRESETS[0].fps, { mutShift: 0 });
+assert.ok(lpTick.playbackSample !== null, 'Playing path looper must emit automation playbackSample');
+
+// Lossless PCM WAV recorder check
+const rec = new WavRecorder();
+rec.start(48000);
+rec.pushChunk(new Float32Array(256).fill(0.25), new Float32Array(256).fill(-0.25));
+const wavBytes = rec.stopAndEncode();
+assert.equal(wavBytes.length, 44 + 256 * 4, 'Stereo 16-bit WAV byte length');
+assert.equal(String.fromCharCode(wavBytes[0], wavBytes[1], wavBytes[2], wavBytes[3]), 'RIFF');
+assert.equal(String.fromCharCode(wavBytes[8], wavBytes[9], wavBytes[10], wavBytes[11]), 'WAVE');
+console.log('   PASS: Studio DAW Engine, 3D Step Ring, Automation Path Looper, and Lossless WAV Recorder verified.');

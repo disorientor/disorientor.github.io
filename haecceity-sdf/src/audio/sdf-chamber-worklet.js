@@ -276,22 +276,24 @@ class SpatialEnemyAudio {
       let s = 0;
 
       if (c.type === 1) {
-        // Clock-Leech: crisp rhythmic metallic tick/whir panned in 3D space
-        c.tickPhase = (c.tickPhase + 7.5 * dt) % 1;
-        const gate = c.tickPhase < 0.12 ? Math.exp(-c.tickPhase * 28.0) : 0.06;
-        c.phase = (c.phase + 640 * dt) % 1;
-        s = (Math.sin(TAU * c.phase) * 0.35 + n * 0.65) * gate * 0.11;
+        // Clock-Leech: crisp zero-noise metallic tick panned in 3D space (100% silent between ticks!)
+        c.tickPhase = (c.tickPhase + 6.0 * dt) % 1;
+        if (c.tickPhase < 0.055) {
+          const env = Math.exp(-c.tickPhase * 52.0);
+          c.phase = (c.phase + 880 * dt) % 1;
+          s = Math.sin(TAU * c.phase) * env * 0.085;
+        }
       } else if (c.type === 2) {
-        // Tape-Worm: low granular burrowing scrape
-        c.lp += (n - c.lp) * 0.04;
-        c.phase = (c.phase + 58 * dt) % 1;
-        s = (c.lp * 0.7 + Math.sin(TAU * c.phase) * 0.25) * 0.14;
-      } else {
-        // Sub-Warden / Boss: sub-harmonic pressure hum swelling with charge
-        const f = 52 + c.charge * 68;
+        // Tape-Worm: clean low muted sub-pulse (no white noise hiss!)
+        c.tickPhase = (c.tickPhase + 2.2 * dt) % 1;
+        const env = 0.5 - 0.5 * Math.cos(TAU * c.tickPhase);
+        c.phase = (c.phase + 64 * dt) % 1;
+        s = Math.sin(TAU * c.phase) * env * 0.065;
+      } else if (c.charge > 0.42) {
+        // Sub-Warden / Boss: clean pure-sine sub swell ONLY while actively charging a shockwave
+        const f = 54 + c.charge * 52;
         c.phase = (c.phase + f * dt) % 1;
-        const raw = Math.sin(TAU * c.phase) + 0.35 * Math.sin(TAU * c.phase * 2.01);
-        s = raw * (0.06 + c.charge * 0.14);
+        s = Math.sin(TAU * c.phase) * (c.charge - 0.42) * 0.14;
       }
 
       const g = c.gain;
@@ -390,8 +392,14 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     this.enemyAudio = new SpatialEnemyAudio(this.sr);
     this.playing = false;
 
-    // Subtle parallel wet spatial room reflection return (never masks Haecceity's direct punch!)
-    this.chamberGain = 0.24;
+    // Lossless stereo master capture buffer (posts 4096-sample chunks when recording)
+    this.recording = false;
+    this.recBufL = new Float32Array(4096);
+    this.recBufR = new Float32Array(4096);
+    this.recIdx = 0;
+
+    // Clean subtle parallel wet spatial room reflection return (never adds fuzz or masks Haecceity!)
+    this.chamberGain = 0.14;
     this.masterGain = 0.90;
     this.autoErode = true;
     this.erodeThreshold = 0.28;
@@ -468,6 +476,19 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       case 'combatEvent':
         this.enemyAudio.triggerEvent(msg.kind || 3, msg.pan || 0);
         break;
+      case 'record':
+        this.recording = !!msg.active;
+        if (!this.recording && this.recIdx > 0) {
+          this.port.postMessage({
+            type: 'recChunk',
+            l: this.recBufL.slice(0, this.recIdx),
+            r: this.recBufR.slice(0, this.recIdx),
+          });
+          this.recIdx = 0;
+        } else if (this.recording) {
+          this.recIdx = 0;
+        }
+        break;
     }
   }
 
@@ -506,8 +527,9 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const [fL, fR] = this.footsteps.process();
       const [eL, eR] = this.enemyAudio.process();
 
-      const excL = sendL * 0.42 + wL * 0.65 + fL * 0.75 + eL * 0.45;
-      const excR = sendR * 0.42 + wR * 0.65 + fR * 0.75 + eR * 0.45;
+      // Keep enemy cues dry & panned cleanly (never recirculated into FDN feedback)
+      const excL = sendL * 0.36 + wL * 0.55 + fL * 0.65;
+      const excR = sendR * 0.36 + wR * 0.55 + fR * 0.65;
 
       for (let k = 0; k < NUM_LINES; k++) {
         this.curDelaySamp[k] += (this.targetDelaySamp[k] - this.curDelaySamp[k]) * slewDelay;
@@ -525,12 +547,6 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
           const ap = -sh * s + this.allpassState[k];
           this.allpassState[k] = s + sh * ap;
           s = s * (1.0 - sh * 0.45) + ap * (sh * 0.45);
-        }
-
-        const drv = this.curDrive[k];
-        if (drv > 0.1) {
-          const folded = Math.sin(s * (1.0 + drv * 2.2));
-          s = s * (1.0 - drv * 0.35) + folded * (drv * 0.35);
         }
 
         s = this.dc[k].process(s);
@@ -568,8 +584,22 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       outL[i] = finalL;
       outR[i] = finalR;
 
+      if (this.recording) {
+        this.recBufL[this.recIdx] = clamp(sendL + finalL, -1, 1);
+        this.recBufR[this.recIdx] = clamp(sendR + finalR, -1, 1);
+        this.recIdx++;
+        if (this.recIdx >= this.recBufL.length) {
+          this.port.postMessage({
+            type: 'recChunk',
+            l: new Float32Array(this.recBufL),
+            r: new Float32Array(this.recBufR),
+          });
+          this.recIdx = 0;
+        }
+      }
+
       const chMono = 0.5 * (chL + chR);
-      const chAbs = Math.abs(chMono) * Math.max(0.35, wetReturn * 2.0);
+      const chAbs = Math.max(Math.abs(chL), Math.abs(chR)) * 2.5;
       this.rmsEnv += (chAbs - this.rmsEnv) * (chAbs > this.rmsEnv ? envAtk : envRel);
 
       if ((chMono >= 0 && this.prevMono < 0) || (chMono < 0 && this.prevMono >= 0)) {

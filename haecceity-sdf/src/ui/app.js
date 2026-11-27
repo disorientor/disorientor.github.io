@@ -36,8 +36,11 @@ import {
 } from '../sdf/sdf-vm.js';
 import { SdfHaecceityAudioBridge } from '../audio/sdf-audio-bridge.js';
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../audio/haecceity-breaks.js';
+import { WavRecorder } from '../audio/wav-recorder.js';
+import { DawEngine } from '../daw/daw-engine.js';
 import { WorldEntityManager } from '../game/world-entities.js';
 import { SdfHaecceityRenderer } from '../visual/sdf-renderer.js';
+import { DawConsoleUI } from './daw-console.js';
 import { FG_FIELD_NAMES } from '../visual/haecceity-suite.js';
 import { SdfHudOverlay } from '../visual/hud-overlay.js';
 import { WEAPON_DEFS } from '../visual/fps-weapons.js';
@@ -49,15 +52,15 @@ function clamp(v, lo, hi) {
 // Exact Haecceity Web channel balance (with MumbleSpeak 0.0) + subtle parallel 3D room reflection send!
 const MIX_DEFAULTS = {
   haecceity: {
-    kickGain: 0.62,
-    drumGain: 0.78,
+    kickGain: 0.66,
+    drumGain: 0.82,
     idmGain: 0.90,
-    unstableGain: 0.56,
+    unstableGain: 0.42,
     mumbleGain: 0.0,
     masterGain: 0.88,
   },
   chamber: {
-    chamberGain: 0.24,
+    chamberGain: 0.14,
     masterGain: 0.90,
   },
 };
@@ -142,8 +145,11 @@ class HaecceitySdfApp {
     this.breakCycleIdx = -1;
 
     this.entities = new WorldEntityManager();
+    this.daw = new DawEngine();
+    this.recorder = new WavRecorder();
     this.lastEntityAudioMs = 0;
     this.lastCombatSyncMs = 0;
+    this.lastDawUiSyncMs = 0;
 
     this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
     this.entities.enterSector(0, 0, this.worldSeed, -1.65);
@@ -155,6 +161,65 @@ class HaecceitySdfApp {
       onHaecceityTelemetry: (t) => this.renderer.updateHaecceityTelemetry(t),
       onChamberTelemetry: (t) => this.renderer.updateChamberTelemetry(t),
       onAudioWrite: (ev) => this.onAudioWrite(ev),
+      onRecChunk: (ch) => this.recorder.pushChunk(ch.l, ch.r),
+    });
+
+    this.dawConsole = new DawConsoleUI(document.getElementById('daw-console'), {
+      onTogglePlay: () => this.toggleTransport(),
+      onToggleBpmLock: () => {
+        this.daw.setBpmLock(this.daw.bpmLock === null ? this.coupled.frame.bpm : null);
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onNudgeBpm: (delta) => {
+        const cur = this.daw.bpmLock ?? this.coupled.frame.bpm;
+        this.daw.setBpmLock(cur + delta);
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onTapTempo: () => {
+        this.daw.tapTempo(performance.now());
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onCycleBreak: () => {
+        this.breakCycleIdx = (this.breakCycleIdx + 1) % HAECCEITY_BREAKS.length;
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.4 });
+      },
+      onCycleKit: () => {
+        this.soundCfg.kitIndex = ((this.soundCfg.kitIndex ?? -1) + 1) % 12;
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onToggleRec: () => this.toggleWavRecording(),
+      onStemGain: (stem, val) => {
+        this.daw.setStemGain(stem, val);
+        this.pushMixerGains();
+      },
+      onStemMute: (stem) => {
+        this.daw.toggleStemMute(stem);
+        this.pushMixerGains();
+      },
+      onStemSolo: (stem) => {
+        this.daw.toggleStemSolo(stem);
+        this.pushMixerGains();
+      },
+      onToggleStep: (laneId, stepIdx) => {
+        this.daw.toggleStepCell(laneId, stepIdx);
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onClearSteps: () => {
+        this.daw.clearStepOverrides();
+        this.syncTapeEverywhere({ forceAudio: true });
+      },
+      onScenePad: (slotIdx, forceSave) => this.handleSceneSlot(slotIdx, forceSave),
+      onToggleStepRing: () => {
+        this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 140 });
+      },
+      onTogglePath: () => {
+        this.daw.togglePathLooper(this.cam, this.weaponMod);
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 3, param: 180 });
+      },
+      onClearPath: () => {
+        this.daw.clearPathLooper();
+      },
     });
 
     this.setupAudioUnlock();
@@ -272,13 +337,14 @@ class HaecceitySdfApp {
       }
     }
 
-    // Layer Haecceity Breaks + live Enemy/Boss stem mutations onto the blended frame!
+    // Layer Haecceity Breaks + live Enemy/Boss stem mutations + Studio DAW overrides onto the blended frame!
     const combat = this.entities?.combatState || null;
     const brk = selectBreakForSector(this.currentSector?.seed16 ?? 0xdead, this.scene?.tempoArchetype ?? 0, {
       overrideIdx: this.breakCycleIdx,
       isBoss: !!combat?.isBossSector,
     });
     out.frame = applyHaecceityBreakToFrame(out.frame, brk, combat);
+    if (this.daw) out.frame = this.daw.applyDawToFrame(out.frame);
     return out;
   }
 
@@ -354,6 +420,7 @@ class HaecceitySdfApp {
       for (const [key, value] of Object.entries(MIX_DEFAULTS.chamber)) {
         this.audio.sendChamber({ type: 'mixParam', key, value });
       }
+      this.pushMixerGains();
       this.audio.sendChamber({ type: 'erodeConfig', enabled: this.autoErode });
       this.pushAudioState(true);
     }
@@ -363,6 +430,88 @@ class HaecceitySdfApp {
       this.audio.sendHaecceity({ type: 'transport', playing: true, bpm });
       this.audio.sendChamber({ type: 'transport', playing: true, bpm });
     }
+  }
+
+  async toggleTransport() {
+    await this.bootAudioAndPlay().catch(() => {});
+    if (this.audio.ready) {
+      this.playing = !this.playing;
+      const bpm = this.coupled.frame.bpm;
+      this.audio.sendHaecceity({ type: 'transport', playing: this.playing, bpm });
+      this.audio.sendChamber({ type: 'transport', playing: this.playing, bpm });
+    }
+  }
+
+  pushMixerGains() {
+    if (!this.daw) return;
+    const eff = this.daw.getEffectiveMixGains();
+    for (const [key, value] of Object.entries(eff.haecceity)) {
+      this.audio.sendHaecceity({ type: 'mixParam', key, value });
+    }
+    for (const [key, value] of Object.entries(eff.chamber)) {
+      this.audio.sendChamber({ type: 'mixParam', key, value });
+    }
+  }
+
+  async toggleWavRecording() {
+    if (!this.recorder.recording) {
+      await this.bootAudioAndPlay().catch(() => {});
+      const sr = this.audio.ctx?.sampleRate || 48000;
+      this.recorder.start(sr);
+      this.audio.sendChamber({ type: 'record', active: true });
+    } else {
+      this.audio.sendChamber({ type: 'record', active: false });
+      setTimeout(() => {
+        const wavBytes = this.recorder.stopAndEncode();
+        if (wavBytes) this.recorder.triggerDownload(wavBytes, 'haecceity-sdf');
+      }, 60);
+    }
+  }
+
+  handleSceneSlot(slotIdx, forceSave = false) {
+    const hasSaved = !!this.daw.scenes[slotIdx];
+    if (forceSave || !hasSaved) {
+      this.daw.saveScene(slotIdx, {
+        tape: this.tape,
+        seed16: this.scene.seed16,
+        archetype: this.scene.tempoArchetype,
+        breakCycleIdx: this.breakCycleIdx,
+        soundCfg: this.soundCfg,
+        weaponMod: this.weaponMod,
+      });
+      this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 196 });
+      return;
+    }
+    const immediate = !this.playing;
+    const restored = this.daw.queueScene(slotIdx, { immediate });
+    if (restored) this.applyRestoredScene(restored);
+  }
+
+  applyRestoredScene(sc) {
+    if (!sc) return;
+    this.pushUndoSnapshot();
+    this.tape.set(sc.tape);
+    this.breakCycleIdx = sc.breakCycleIdx ?? -1;
+    Object.assign(this.soundCfg, sc.soundCfg || {});
+    Object.assign(this.weaponMod, sc.weaponMod || {});
+    this.scene = createSceneWithOverrides(sc.seed16, {
+      projectId: this.soundCfg.projectId,
+      archetype: sc.archetype,
+      glitchCount: this.renderer.manifest?.glitches?.length || 40,
+    });
+    this.currentSector.scene = this.scene;
+    this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.72);
+    this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
+    this.audio.sendChamber({ type: 'sectorBridge', amount: 0.45 });
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.85, snap: true });
+  }
+
+  fireWeaponAtStepPillar(pillarHit, toolId, { alt = false } = {}) {
+    this.daw.editStepPillar(pillarHit.step, toolId, { alt });
+    this.hud.weapons.fire(toolId, pillarHit.pos, { alt });
+    this.audio.sendChamber({ type: 'weaponFire', weapon: (WEAPON_DEFS[toolId] || WEAPON_DEFS.mutate).idx, param: 120 + pillarHit.step * 8, alt });
+    this.audio.sendHaecceity({ type: 'trigDrum', slot: (pillarHit.step % 4 === 0) ? 0 : 1, vel: 0.92 });
+    this.syncTapeEverywhere({ forceAudio: true, pulse: 0.55 });
   }
 
   pushUndoSnapshot() {
@@ -802,6 +951,7 @@ class HaecceitySdfApp {
         btn.classList.add('is-active');
         this.audio.unlock();
         void this.bootAudioAndPlay().catch(() => {});
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, 0, 0, document.getElementById('hud-canvas').getBoundingClientRect().width / Math.max(1, document.getElementById('hud-canvas').getBoundingClientRect().height));
         const entHit = this.pickEnemyCenter();
         const hit = this.pickCenterCrosshair();
         const isCont = this.activeTool === 'stretch' || (this.activeTool === 'nop' && !alt);
@@ -809,7 +959,9 @@ class HaecceitySdfApp {
           this.holdFire = { btn: alt ? 2 : 0, toolId: this.activeTool, alt, accumScrub: 0 };
           return;
         }
-        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+        if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
+          this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
+        } else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
           this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
         } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
@@ -899,13 +1051,17 @@ class HaecceitySdfApp {
       const alt = e.button === 2;
 
       if (this.pointerLocked) {
+        const rect = hudCanvas.getBoundingClientRect();
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, 0, 0, rect.width / Math.max(1, rect.height));
         const entHit = this.pickEnemyCenter();
         const hit = this.pickCenterCrosshair();
         if (isContinuousWeapon(this.activeTool, e.button)) {
           this.holdFire = { btn: e.button, toolId: this.activeTool, alt, accumScrub: 0 };
           return;
         }
-        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+        if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
+          this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
+        } else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
           this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
         } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
@@ -1004,9 +1160,15 @@ class HaecceitySdfApp {
 
       if (!dragged && !wasHold) {
         const alt = downBtn === 2;
+        const rect = hudCanvas.getBoundingClientRect();
+        const ndcX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+        const ndcY = 1 - ((e.clientY - rect.top) / Math.max(1, rect.height)) * 2;
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, ndcX, ndcY, rect.width / Math.max(1, rect.height));
         const entHit = this.pickEnemyAtClientPos(e.clientX, e.clientY);
         const hit = this.pickAtClientPos(e.clientX, e.clientY);
-        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+        if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
+          this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
+        } else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
           this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
         } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
@@ -1060,6 +1222,13 @@ class HaecceitySdfApp {
 
   setupKeyboard() {
     window.addEventListener('keydown', async (e) => {
+      // Tab toggles the hidden Studio DAW Console (0 pixels on screen until pressed!)
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        this.dawConsole?.toggle();
+        return;
+      }
+
       // Space is strictly JUMP ONLY (never scrolls, never clicks buttons, never rerandomises!)
       if (e.code === 'Space') {
         e.preventDefault();
@@ -1067,9 +1236,13 @@ class HaecceitySdfApp {
         return;
       }
 
-      // Desktop: hit Escape in screen to toggle mouse look (pointer lock)!
+      // Desktop: hit Escape to close DAW Console (if open) or toggle mouse look (pointer lock)!
       if (e.code === 'Escape') {
         e.preventDefault();
+        if (this.dawConsole?.isOpen) {
+          this.dawConsole.setOpen(false);
+          return;
+        }
         const hudCanvas = document.getElementById('hud-canvas');
         if (document.pointerLockElement === hudCanvas) {
           document.exitPointerLock?.();
@@ -1102,9 +1275,23 @@ class HaecceitySdfApp {
           if (this.cam.mode !== 'fps') this.toggleCameraMode();
           Promise.resolve(hudCanvas.requestPointerLock?.()).catch(() => {});
         }
+      } else if (e.shiftKey && e.code.startsWith('Digit') && e.code.length === 6) {
+        const slot = Number(e.code[5]) - 1;
+        if (slot >= 0 && slot < 8) {
+          e.preventDefault();
+          this.handleSceneSlot(slot, false);
+        }
       } else if (e.key >= '1' && e.key <= '6') {
         const tool = PATCH_TOOLS[Number(e.key) - 1];
         if (tool) this.selectTool(tool.id);
+      } else if (e.code === 'KeyO') {
+        this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
+        this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 140 });
+      } else if (e.code === 'KeyT') {
+        if (e.shiftKey) this.daw.clearPathLooper();
+        else this.daw.togglePathLooper(this.cam, this.weaponMod);
+      } else if (e.code === 'KeyV') {
+        void this.toggleWavRecording();
       } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
         const n = this.renderer.manifest?.backgrounds?.length || 51;
         this.bgCycleIdx = (this.bgCycleIdx + (e.code === 'BracketRight' ? 1 : n - 1) + n) % n;
@@ -1278,6 +1465,33 @@ class HaecceitySdfApp {
         this.entities.shockwaveVec,
         this.entities.beaconVec
       );
+
+      // Update Studio DAW clock, Bar-Quantized Scene Banks, 3D Step Ring & Automation Path Looper
+      const dawTick = this.daw.update(dt, this.playing, this.cam, this.weaponMod, {
+        onBarQuantizedScene: (_slot, restored) => this.applyRestoredScene(restored),
+      });
+      if (dawTick.playbackSample) {
+        Object.assign(this.weaponMod, dawTick.playbackSample.weaponMod);
+      }
+      this.renderer.setDawVisuals(
+        this.daw.stepRingOriginVec,
+        this.daw.stepRingMetaVec,
+        this.daw.stepHeightsArr,
+        this.daw.pathOrbVec,
+        this.daw.pathNodesArr
+      );
+      if (this.dawConsole?.isOpen && now - this.lastDawUiSyncMs >= 50) {
+        this.lastDawUiSyncMs = now;
+        this.dawConsole.sync({
+          daw: this.daw,
+          playing: this.playing,
+          breakCycleIdx: this.breakCycleIdx,
+          kitIndex: this.coupled.frame.kitIndex ?? 0,
+          recording: this.recorder.recording,
+          recSec: this.recorder.getDurationSec(),
+          breakName: this.coupled.frame.breakName || 'AUTO',
+        });
+      }
       if (this.playing && now - this.lastEntityAudioMs >= 50) {
         this.lastEntityAudioMs = now;
         this.audio.sendChamber({ type: 'enemyCues', cues: entTick.spatialCues });

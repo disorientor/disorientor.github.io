@@ -14,7 +14,7 @@
  */
 
 export class SdfHaecceityAudioBridge {
-  constructor({ onHaecceityTelemetry, onChamberTelemetry, onAudioWrite } = {}) {
+  constructor({ onHaecceityTelemetry, onChamberTelemetry, onAudioWrite, onRecChunk } = {}) {
     this.ctx = null;
     this.haecceityNode = null;
     this.chamberNode = null;
@@ -25,6 +25,7 @@ export class SdfHaecceityAudioBridge {
     this.onHaecceityTelemetry = onHaecceityTelemetry;
     this.onChamberTelemetry = onChamberTelemetry;
     this.onAudioWrite = onAudioWrite;
+    this.onRecChunk = onRecChunk;
 
     this.pendingHaecceity = [];
     this.pendingChamber = [];
@@ -83,7 +84,7 @@ export class SdfHaecceityAudioBridge {
         }
 
         const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=8', import.meta.url).href;
-        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=4', import.meta.url).href;
+        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=6', import.meta.url).href;
 
         await Promise.all([
           ctx.audioWorklet.addModule(haecceityUrl),
@@ -122,6 +123,8 @@ export class SdfHaecceityAudioBridge {
             this.onChamberTelemetry(d);
           } else if (d.type === 'audioWrite' && this.onAudioWrite) {
             this.onAudioWrite(d);
+          } else if (d.type === 'recChunk' && this.onRecChunk) {
+            this.onRecChunk(d);
           }
         };
 
