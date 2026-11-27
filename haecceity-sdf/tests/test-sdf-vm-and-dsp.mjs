@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { createScene } from '../../haecceity/src/xy-allocator.js';
 import { textToPhonemes } from '../../haecceity/src/audio/mumble.js';
 import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpiler.js';
+import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../src/audio/haecceity-breaks.js';
+import { ENEMY_TYPE, WorldEntityManager, isConvergenceSector } from '../src/game/world-entities.js';
 import {
   CHAMBER_PRESETS,
   GENRE_BIN_PROJECTS,
@@ -258,6 +260,9 @@ for (let b = 0; b < 600; b++) {
   if (b === 150) cProc.handleMessage({ type: 'worldSculpt', cutoffNorm: 0.85, resonance: 0.42, crush: 0.35, combHz: 240, combMix: 0.28, morphWash: 0.45 });
   if (b === 165) cProc.handleMessage({ type: 'sectorBridge', amount: 0.62 });
   if (b === 180) cProc.handleMessage({ type: 'weaponBeam', mode: 6, progress: 0.8, param: 140 });
+  if (b === 195) cProc.handleMessage({ type: 'enemyCues', cues: [{ type: 1, pan: -0.6, dist: 3.2, charge: 0 }, { type: 3, pan: 0.5, dist: 4.5, charge: 0.8 }] });
+  if (b === 210) cProc.handleMessage({ type: 'combatEvent', kind: 1, pan: 0 });
+  if (b === 225) cProc.handleMessage({ type: 'combatEvent', kind: 4, pan: 0.2 });
   if (b === 240) cProc.handleMessage({ type: 'weaponBeam', mode: 0 });
   assert.equal(hProc.process([], [[hOutL, hOutR]]), true);
   assert.equal(cProc.process([[hOutL, hOutR]], [[cOutL, cOutR]]), true);
@@ -324,3 +329,42 @@ for (const g of manifest.glitches) {
   assert.ok(!/shader_type|render_mode|hint_|source_color/.test(glsl), `Leaked Godot syntax in ${g.id}`);
 }
 console.log('   PASS: All 51 backgrounds and 40 glitch shaders resolved & transpiled cleanly from haecceity-sdf/.');
+
+console.log('6. Testing Haecceity Breaks Library (16 breaks) & World Entities (Enemies, Jump Pads, Beacons, Bosses)...');
+assert.equal(HAECCEITY_BREAKS.length, 16, 'Expected 16 Haecceity breaks');
+for (const brk of HAECCEITY_BREAKS) {
+  assert.equal(brk.kick.length, 16, `Break ${brk.id} kick length`);
+  assert.equal(brk.drums.length, 8, `Break ${brk.id} drum slots`);
+  for (const row of brk.drums) assert.equal(row.length, 16, `Break ${brk.id} row length`);
+}
+const bSel = selectBreakForSector(0xdead, 0);
+const bFrame = applyHaecceityBreakToFrame(customCoupled.frame, bSel, { leechThreat: 0.7, overclock: 0 });
+assert.equal(bFrame.drumPattern.length, 8);
+assert.equal(bFrame.idm.model, 2, 'Clock-Leech threat should force IDM ratchet/cut');
+const bossStripped = applyHaecceityBreakToFrame(customCoupled.frame, HAECCEITY_BREAKS[15], {
+  bossLimbs: [false, false, false, false],
+});
+assert.equal(bossStripped.kickPattern.reduce((a, b) => a + b, 0), 0, 'Destroyed kick limb should strip kicks');
+assert.equal(bossStripped.glitch.wet, 0, 'Destroyed FX limb should strip glitch');
+
+const wem = new WorldEntityManager();
+wem.enterSector(0, 0, 0xdead, -1.5625);
+assert.equal(wem.activeEntities.length, 2, 'Origin sector spawns Clock-Leech + Sub-Warden');
+assert.equal(wem.activePads.length, 2, 'Every sector spawns 2 Jump Pads');
+assert.ok(wem.beacon !== null, 'Sky Beacon points to nearest Convergence Boss sector');
+assert.ok(isConvergenceSector(wem.beacon.sx, wem.beacon.sz), 'Beacon must be a Convergence Boss sector');
+
+// Test weapon hits & kill on Clock-Leech
+const leech = wem.activeEntities[0];
+wem.hitEnemy(leech, 'warp');
+assert.ok(leech.stun > 2.0, '4:WRP must stun enemy');
+const killRes = wem.hitEnemy(leech, 'xor');
+assert.ok(killRes.killed, 'Follow-up 5:XOR should kill weakened Clock-Leech');
+assert.ok(wem.combatState.overclock > 0.9, 'Enemy kill should trigger Overclock Amen break');
+
+// Test Convergence Boss sector spawning Core + 4 Stem Limbs
+wem.enterSector(wem.beacon.sx, wem.beacon.sz, 0xdead, -1.5625);
+assert.equal(wem.activeEntities.length, 5, 'Boss sector spawns Core + 4 Stem Limbs');
+assert.equal(wem.activeEntities[0].type, ENEMY_TYPE.BOSS_CORE);
+assert.equal(wem.activeEntities[1].type, ENEMY_TYPE.BOSS_LIMB);
+console.log('   PASS: 16 Haecceity breaks, SDF enemies, weapon reactions, jump pads, sky beacons, and Boss limbs verified.');

@@ -83,7 +83,7 @@ export class SdfHaecceityAudioBridge {
         }
 
         const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=8', import.meta.url).href;
-        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=3', import.meta.url).href;
+        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=4', import.meta.url).href;
 
         await Promise.all([
           ctx.audioWorklet.addModule(haecceityUrl),

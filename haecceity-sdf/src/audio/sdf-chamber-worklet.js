@@ -197,6 +197,160 @@ class WeaponFoley {
   }
 }
 
+/**
+ * 3D Spatialized Enemy Audio Cues & Combat/Jump-Pad Brutalist Foley
+ * - Up to 4 live panned enemy hums/telegraphs so you hear parasites orbiting behind you
+ * - Non-melodic mechanical transients for jump pads, shockwave launches, hits, and banishes
+ */
+class SpatialEnemyAudio {
+  constructor(sr) {
+    this.sr = sr;
+    this.cues = Array.from({ length: 4 }, () => ({
+      active: false,
+      type: 1,
+      pan: 0,
+      gain: 0,
+      targetGain: 0,
+      charge: 0,
+      phase: 0,
+      tickPhase: 0,
+      rng: 0x4123,
+      lp: 0,
+    }));
+    this.events = Array.from({ length: 4 }, () => ({
+      active: false,
+      kind: 0, // 1=jumpPad, 2=shockwave, 3=enemyHit, 4=enemyKill, 5=playerHit
+      age: 0,
+      dur: 0.2,
+      pan: 0,
+      p1: 0,
+      rng: 0x7711,
+    }));
+    this.evCursor = 0;
+  }
+
+  updateCues(list) {
+    const arr = Array.isArray(list) ? list : [];
+    for (let i = 0; i < this.cues.length; i++) {
+      const c = this.cues[i];
+      const src = arr[i];
+      if (!src || src.dist > 11.5) {
+        c.targetGain = 0;
+        continue;
+      }
+      c.active = true;
+      c.type = src.type | 0;
+      c.pan = clamp(Number(src.pan) || 0, -1, 1);
+      c.charge = clamp(Number(src.charge) || 0, 0, 1);
+      const atten = clamp(1.0 - (src.dist - 1.2) / 10.5, 0, 1);
+      c.targetGain = atten * atten * (src.stun ? 0.32 : 1.0);
+    }
+  }
+
+  triggerEvent(kind, pan = 0) {
+    const ev = this.events[this.evCursor];
+    this.evCursor = (this.evCursor + 1) % this.events.length;
+    ev.active = true;
+    ev.kind = kind | 0;
+    ev.age = 0;
+    ev.p1 = 0;
+    ev.pan = clamp(pan, -1, 1);
+    ev.rng = ((ev.rng * 1664525) + 1013904223 + kind * 131) >>> 0;
+    ev.dur = kind === 4 ? 0.38 : (kind === 2 ? 0.34 : (kind === 1 ? 0.24 : 0.14));
+  }
+
+  process() {
+    let outL = 0;
+    let outR = 0;
+    const dt = 1.0 / this.sr;
+
+    for (let i = 0; i < this.cues.length; i++) {
+      const c = this.cues[i];
+      c.gain += (c.targetGain - c.gain) * 0.0025;
+      if (c.gain < 0.0015) {
+        c.active = false;
+        continue;
+      }
+      c.rng = (Math.imul(c.rng, 1664525) + 1013904223) >>> 0;
+      const n = (c.rng / 2147483648.0) - 1.0;
+      let s = 0;
+
+      if (c.type === 1) {
+        // Clock-Leech: crisp rhythmic metallic tick/whir panned in 3D space
+        c.tickPhase = (c.tickPhase + 7.5 * dt) % 1;
+        const gate = c.tickPhase < 0.12 ? Math.exp(-c.tickPhase * 28.0) : 0.06;
+        c.phase = (c.phase + 640 * dt) % 1;
+        s = (Math.sin(TAU * c.phase) * 0.35 + n * 0.65) * gate * 0.11;
+      } else if (c.type === 2) {
+        // Tape-Worm: low granular burrowing scrape
+        c.lp += (n - c.lp) * 0.04;
+        c.phase = (c.phase + 58 * dt) % 1;
+        s = (c.lp * 0.7 + Math.sin(TAU * c.phase) * 0.25) * 0.14;
+      } else {
+        // Sub-Warden / Boss: sub-harmonic pressure hum swelling with charge
+        const f = 52 + c.charge * 68;
+        c.phase = (c.phase + f * dt) % 1;
+        const raw = Math.sin(TAU * c.phase) + 0.35 * Math.sin(TAU * c.phase * 2.01);
+        s = raw * (0.06 + c.charge * 0.14);
+      }
+
+      const g = c.gain;
+      const gL = Math.sqrt(0.5 * (1.0 - c.pan));
+      const gR = Math.sqrt(0.5 * (1.0 + c.pan));
+      outL += s * g * gL;
+      outR += s * g * gR;
+    }
+
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (!ev.active) continue;
+      ev.age += dt;
+      const u = ev.age / ev.dur;
+      if (u >= 1.0) {
+        ev.active = false;
+        continue;
+      }
+      ev.rng = (Math.imul(ev.rng, 1664525) + 1013904223) >>> 0;
+      const n = (ev.rng / 2147483648.0) - 1.0;
+      let s = 0;
+
+      if (ev.kind === 1) {
+        // Jump-Pad pneumatic upward whoosh
+        const f = 85 + u * 290;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.45 + n * 0.35) * Math.sin(u * Math.PI) * 0.36;
+      } else if (ev.kind === 2) {
+        // Sub-Warden shockwave release drop
+        const f = 140 * Math.exp(-u * 6.0) + 32;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.68 + n * Math.exp(-u * 9.0) * 0.32) * Math.exp(-u * 3.5) * 0.48;
+      } else if (ev.kind === 3) {
+        // Enemy hit metallic fracture crunch
+        const f = 320 * Math.exp(-u * 12.0) + 95;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.4 + n * 0.6) * Math.exp(-u * 14.0) * 0.38;
+      } else if (ev.kind === 4) {
+        // Enemy banish / Boss limb shatter sub-implosion
+        const f = 180 * Math.exp(-u * 7.5) + 26;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.62 + n * Math.exp(-u * 8.0) * 0.42) * Math.exp(-u * 3.2) * 0.56;
+      } else if (ev.kind === 5) {
+        // Player hit by shockwave thump
+        const f = 92 * Math.exp(-u * 10.0) + 30;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.7 + n * 0.3) * Math.exp(-u * 9.0) * 0.52;
+      }
+
+      const gL = Math.sqrt(0.5 * (1.0 - ev.pan));
+      const gR = Math.sqrt(0.5 * (1.0 + ev.pan));
+      outL += s * gL;
+      outR += s * gR;
+    }
+
+    return [outL, outR];
+  }
+}
+
 class SdfChamberProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -233,6 +387,7 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
     this.weaponFoley = new WeaponFoley(this.sr);
     this.footsteps = new FootstepFoley(this.sr);
+    this.enemyAudio = new SpatialEnemyAudio(this.sr);
     this.playing = false;
 
     // Subtle parallel wet spatial room reflection return (never masks Haecceity's direct punch!)
@@ -307,6 +462,12 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       case 'sectorBridge':
         this.bridgeBoost = Math.max(this.bridgeBoost, clamp(msg.amount ?? 0.5, 0.1, 0.85));
         break;
+      case 'enemyCues':
+        this.enemyAudio.updateCues(msg.cues);
+        break;
+      case 'combatEvent':
+        this.enemyAudio.triggerEvent(msg.kind || 3, msg.pan || 0);
+        break;
     }
   }
 
@@ -343,9 +504,10 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
       const [wL, wR] = this.weaponFoley.process();
       const [fL, fR] = this.footsteps.process();
+      const [eL, eR] = this.enemyAudio.process();
 
-      const excL = sendL * 0.42 + wL * 0.65 + fL * 0.75;
-      const excR = sendR * 0.42 + wR * 0.65 + fR * 0.75;
+      const excL = sendL * 0.42 + wL * 0.65 + fL * 0.75 + eL * 0.45;
+      const excR = sendR * 0.42 + wR * 0.65 + fR * 0.75 + eR * 0.45;
 
       for (let k = 0; k < NUM_LINES; k++) {
         this.curDelaySamp[k] += (this.targetDelaySamp[k] - this.curDelaySamp[k]) * slewDelay;
@@ -400,8 +562,8 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const chR = (y[1] - y[3] + y[5] + y[7]) * 0.36 * skewR;
 
       const wetReturn = clamp(baseWet * (0.60 + this.curEnclosure * 0.45 + this.curMorphWash * 0.40 + this.bridgeBoost * 0.45), 0, 0.72);
-      const finalL = fastTanh(this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45) * this.masterGain);
-      const finalR = fastTanh(this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45) * this.masterGain);
+      const finalL = fastTanh(this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45 + eL * 0.65) * this.masterGain);
+      const finalR = fastTanh(this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45 + eR * 0.65) * this.masterGain);
 
       outL[i] = finalL;
       outR[i] = finalR;

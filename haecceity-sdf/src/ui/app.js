@@ -35,6 +35,8 @@ import {
   stepFpsPlayer,
 } from '../sdf/sdf-vm.js';
 import { SdfHaecceityAudioBridge } from '../audio/sdf-audio-bridge.js';
+import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../audio/haecceity-breaks.js';
+import { WorldEntityManager } from '../game/world-entities.js';
 import { SdfHaecceityRenderer } from '../visual/sdf-renderer.js';
 import { FG_FIELD_NAMES } from '../visual/haecceity-suite.js';
 import { SdfHudOverlay } from '../visual/hud-overlay.js';
@@ -137,8 +139,14 @@ class HaecceitySdfApp {
     this.fgCycleIdx = -1;
     this.glCycleIdx = -1;
     this.projCycleIdx = -1;
+    this.breakCycleIdx = -1;
+
+    this.entities = new WorldEntityManager();
+    this.lastEntityAudioMs = 0;
+    this.lastCombatSyncMs = 0;
 
     this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+    this.entities.enterSector(0, 0, this.worldSeed, -1.65);
     this.coupled = this.computeBlendedCoupled();
 
     this.renderer = new SdfHaecceityRenderer(document.getElementById('gl-canvas'));
@@ -157,6 +165,13 @@ class HaecceitySdfApp {
 
     this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0);
     this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+    this.renderer.setWorldEntities(
+      this.entities.entPosR,
+      this.entities.entMeta,
+      this.entities.padPos,
+      this.entities.shockwaveVec,
+      this.entities.beaconVec
+    );
     this.syncTapeEverywhere({ forceAudio: true, pulse: 0, snap: true });
     this.startLoop();
   }
@@ -225,6 +240,11 @@ class HaecceitySdfApp {
     );
     this.morphWash = 0;
 
+    let out = {
+      ...a,
+      worldSculpt: { ...a.worldSculpt, morphWash: this.morphWash },
+    };
+
     if (this.cam.mode === 'fps' && this.neighborSector) {
       const dx = this.neighborOrigin[0] - this.sectorOrigin[0];
       const dz = this.neighborOrigin[2] - this.sectorOrigin[2];
@@ -246,14 +266,20 @@ class HaecceitySdfApp {
           cutoffNorm: lerp(a.worldSculpt.cutoffNorm, b.worldSculpt.cutoffNorm),
           morphWash: this.morphWash,
         };
-        return { ...a, frame, worldSculpt };
+        out = { ...a, frame, worldSculpt };
+      } else {
+        out.worldSculpt.morphWash = this.morphWash;
       }
     }
 
-    return {
-      ...a,
-      worldSculpt: { ...a.worldSculpt, morphWash: this.morphWash },
-    };
+    // Layer Haecceity Breaks + live Enemy/Boss stem mutations onto the blended frame!
+    const combat = this.entities?.combatState || null;
+    const brk = selectBreakForSector(this.currentSector?.seed16 ?? 0xdead, this.scene?.tempoArchetype ?? 0, {
+      overrideIdx: this.breakCycleIdx,
+      isBoss: !!combat?.isBossSector,
+    });
+    out.frame = applyHaecceityBreakToFrame(out.frame, brk, combat);
+    return out;
   }
 
   checkSectorTransition() {
@@ -285,6 +311,14 @@ class HaecceitySdfApp {
 
     this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.75);
     this.renderer.setNeighborSector(this.neighborSector.tape, this.neighborOrigin);
+    this.entities.enterSector(sx, sz, this.worldSeed, this.renderer.floorH ?? -1.5625);
+    this.renderer.setWorldEntities(
+      this.entities.entPosR,
+      this.entities.entMeta,
+      this.entities.padPos,
+      this.entities.shockwaveVec,
+      this.entities.beaconVec
+    );
     this.audio.sendChamber({ type: 'sectorBridge', amount: 0.62 });
     this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
 
@@ -407,6 +441,52 @@ class HaecceitySdfApp {
     this.renderer.setNopDissolve(-1, 0);
   }
 
+  pickEnemyAtClientPos(clientX, clientY) {
+    const hudCanvas = document.getElementById('hud-canvas');
+    const rect = hudCanvas.getBoundingClientRect();
+    const ndcX = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ndcY = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+    const aspect = rect.width / Math.max(1, rect.height);
+    return this.entities.pickEnemyAtNdc(this.cam, ndcX, ndcY, aspect);
+  }
+
+  pickEnemyCenter() {
+    const hudCanvas = document.getElementById('hud-canvas');
+    const rect = hudCanvas.getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
+    return this.entities.pickEnemyAtNdc(this.cam, 0, 0, aspect);
+  }
+
+  fireWeaponAtEnemy(entHit, toolId, { alt = false, dt = 0 } = {}) {
+    const wDef = WEAPON_DEFS[toolId] || WEAPON_DEFS.mutate;
+    const res = this.entities.hitEnemy(entHit.entity, toolId, { alt, dt });
+
+    if (dt === 0) {
+      this.hud.weapons.fire(toolId, entHit.pos, { alt, excisionComplete: res.killed });
+      this.audio.sendChamber({ type: 'weaponFire', weapon: res.killed ? 7 : wDef.idx, param: 164, alt });
+      this.audio.sendChamber({ type: 'combatEvent', kind: res.killed ? 4 : 3, pan: 0 });
+    } else if (res.killed) {
+      this.stopHoldBeam();
+      this.hud.weapons.fire(toolId, entHit.pos, { excisionComplete: true });
+      this.audio.sendChamber({ type: 'weaponFire', weapon: 7, param: 96 });
+      this.audio.sendChamber({ type: 'combatEvent', kind: 4, pan: 0 });
+    }
+
+    // Immediate musical feedback on Haecceity's drum/kick engine!
+    if (res.killed) {
+      this.audio.sendHaecceity({ type: 'trigKick', vel: 1.18 });
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: 1, vel: 1.0 });
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: 7, vel: 0.95 });
+      this.renderer.setSector(this.sectorOrigin, this.worldSeed, res.bossKilled ? 1.0 : 0.55);
+    } else if (dt === 0) {
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: toolId === 'carve' ? 0 : (toolId === 'xor' ? 3 : 1), vel: 0.92 });
+    }
+
+    this.coupled = this.computeBlendedCoupled();
+    this.pushAudioState(dt === 0 || res.killed, res.killed ? 1.0 : 0.45);
+    return res;
+  }
+
   fireWeaponAt(inst, toolId, hitPos3D, { alt = false, targetSector = 0 } = {}) {
     const isNeighbor = targetSector === 1 && this.neighborSector;
     const activeTape = isNeighbor ? this.neighborSector.tape : this.tape;
@@ -478,6 +558,17 @@ class HaecceitySdfApp {
   updateHoldBeam(dt) {
     if (!this.holdFire) return;
     const hf = this.holdFire;
+
+    // Prioritize enemy hits for sustained beams (3:±P shrink/stretch & 6:NULL containment drain!)
+    const entHit = this.pickEnemyCenter();
+    if (entHit) {
+      const prog = clamp(1.0 - entHit.entity.hp / Math.max(0.01, entHit.entity.maxHp), 0, 1);
+      this.hud.weapons.setSustainBeam({ toolId: hf.toolId, target3D: entHit.pos, alt: hf.alt, progress: prog });
+      this.audio.sendChamber({ type: 'weaponBeam', mode: hf.toolId === 'nop' ? 6 : 3, progress: prog });
+      this.fireWeaponAtEnemy(entHit, hf.toolId, { alt: hf.alt, dt });
+      return;
+    }
+
     const hit = this.pointerLocked ? this.pickCenterCrosshair() : this.hoverHit;
     if (!hit || !hit.hit || hit.inst < 0) {
       this.hud.weapons.setSustainBeam(null);
@@ -559,7 +650,16 @@ class HaecceitySdfApp {
     this.tape.set(generateArchetypeChamber(nextSeed, this.scene.tempoArchetype));
     this.integrity.fill(1.0);
     this.worldSeed = nextSeed;
+    this.entities.resetAll();
+    this.entities.enterSector(this.sectorCoords[0], this.sectorCoords[1], this.worldSeed, this.renderer.floorH ?? -1.5625);
     this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.85);
+    this.renderer.setWorldEntities(
+      this.entities.entPosR,
+      this.entities.entMeta,
+      this.entities.padPos,
+      this.entities.shockwaveVec,
+      this.entities.beaconVec
+    );
     this.renderer.resetSimulations();
     this.audio.sendChamber({ type: 'sectorBridge', amount: 0.55 });
     this.audio.sendHaecceity({ type: 'scene', seed16: this.scene.seed16 });
@@ -702,13 +802,16 @@ class HaecceitySdfApp {
         btn.classList.add('is-active');
         this.audio.unlock();
         void this.bootAudioAndPlay().catch(() => {});
+        const entHit = this.pickEnemyCenter();
         const hit = this.pickCenterCrosshair();
         const isCont = this.activeTool === 'stretch' || (this.activeTool === 'nop' && !alt);
         if (isCont) {
           this.holdFire = { btn: alt ? 2 : 0, toolId: this.activeTool, alt, accumScrub: 0 };
           return;
         }
-        if (hit.hit && hit.inst >= 0) {
+        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+          this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
+        } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
         } else if (this.activeTool === 'nop' && alt) {
           this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
@@ -796,12 +899,15 @@ class HaecceitySdfApp {
       const alt = e.button === 2;
 
       if (this.pointerLocked) {
+        const entHit = this.pickEnemyCenter();
         const hit = this.pickCenterCrosshair();
         if (isContinuousWeapon(this.activeTool, e.button)) {
           this.holdFire = { btn: e.button, toolId: this.activeTool, alt, accumScrub: 0 };
           return;
         }
-        if (hit.hit && hit.inst >= 0) {
+        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+          this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
+        } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
         } else if (this.activeTool === 'nop' && alt) {
           this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
@@ -898,8 +1004,11 @@ class HaecceitySdfApp {
 
       if (!dragged && !wasHold) {
         const alt = downBtn === 2;
+        const entHit = this.pickEnemyAtClientPos(e.clientX, e.clientY);
         const hit = this.pickAtClientPos(e.clientX, e.clientY);
-        if (hit.hit && hit.inst >= 0) {
+        if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
+          this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
+        } else if (hit.hit && hit.inst >= 0) {
           this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
         } else if (this.activeTool === 'nop' && alt) {
           this.fireWeaponAt(-1, 'nop', hit.pos, { alt: true });
@@ -968,7 +1077,7 @@ class HaecceitySdfApp {
           if (this.cam.mode !== 'fps') this.toggleCameraMode();
           this.audio.unlock();
           void this.bootAudioAndPlay().catch(() => {});
-          hudCanvas.requestPointerLock?.();
+          Promise.resolve(hudCanvas.requestPointerLock?.()).catch(() => {});
         }
         return;
       }
@@ -991,7 +1100,7 @@ class HaecceitySdfApp {
         if (document.pointerLockElement === hudCanvas) document.exitPointerLock?.();
         else {
           if (this.cam.mode !== 'fps') this.toggleCameraMode();
-          hudCanvas.requestPointerLock?.();
+          Promise.resolve(hudCanvas.requestPointerLock?.()).catch(() => {});
         }
       } else if (e.key >= '1' && e.key <= '6') {
         const tool = PATCH_TOOLS[Number(e.key) - 1];
@@ -1023,6 +1132,9 @@ class HaecceitySdfApp {
       } else if (e.code === 'KeyJ') {
         this.soundCfg.kickRecipe = ((this.soundCfg.kickRecipe ?? -1) + 1) % 8;
         this.syncTapeEverywhere({ forceAudio: true });
+      } else if (e.code === 'KeyB') {
+        this.breakCycleIdx = (this.breakCycleIdx + 1) % HAECCEITY_BREAKS.length;
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.4 });
       } else if (e.code === 'KeyZ') {
         this.undoMutation();
       } else if (e.code === 'KeyE') {
@@ -1134,6 +1246,47 @@ class HaecceitySdfApp {
 
       this.updateHoldBeam(dt);
       this.updateCameraKeyboard(dt);
+
+      // Update SDF Enemies, Jump Pads, Shockwaves, Bosses & 3D Spatial Audio Cues
+      const entTick = this.entities.update(dt, now * 0.001, this.cam, {
+        kickEnv: this.renderer.state?.kickEnv || 0,
+        floorH: this.renderer.floorH ?? -1.5625,
+        tape: this.tape,
+        onWormErode: (worm, res) => {
+          this.writeInst = res.inst;
+          this.writeFlash = 0.85;
+          this.renderer.setTape(this.tape);
+          this.renderer.triggerWeaponReaction({ inst: res.inst, weaponIdx: 5, hitPos: [worm.x, worm.y, worm.z] });
+        },
+        onJumpPad: () => {
+          this.audio.sendChamber({ type: 'combatEvent', kind: 1, pan: 0 });
+          this.audio.sendHaecceity({ type: 'trigDrum', slot: 4, vel: 0.92 });
+        },
+        onShockwaveFire: () => {
+          this.audio.sendChamber({ type: 'combatEvent', kind: 2, pan: 0 });
+          this.audio.sendHaecceity({ type: 'trigKick', vel: 1.12 });
+        },
+        onPlayerHit: () => {
+          this.audio.sendChamber({ type: 'combatEvent', kind: 5, pan: 0 });
+          this.weaponMod.xorSurge = Math.max(this.weaponMod.xorSurge, 0.72);
+        },
+      });
+      this.renderer.setWorldEntities(
+        this.entities.entPosR,
+        this.entities.entMeta,
+        this.entities.padPos,
+        this.entities.shockwaveVec,
+        this.entities.beaconVec
+      );
+      if (this.playing && now - this.lastEntityAudioMs >= 50) {
+        this.lastEntityAudioMs = now;
+        this.audio.sendChamber({ type: 'enemyCues', cues: entTick.spatialCues });
+      }
+      if (this.playing && (entTick.combatState.hasEnemies || entTick.combatState.overclock > 0.05) && now - this.lastCombatSyncMs >= 160) {
+        this.lastCombatSyncMs = now;
+        this.coupled = this.computeBlendedCoupled();
+        this.pushAudioState(false, 0);
+      }
 
       const activeHover = this.hoverHit?.hit ? this.hoverHit.inst : -1;
       this.renderer.setHighlights({

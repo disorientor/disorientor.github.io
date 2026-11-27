@@ -118,6 +118,13 @@ uniform float u_beamIntensity;
 uniform vec3 u_beamStart;     // 3D world muzzle position
 uniform vec3 u_beamEnd;       // 3D world impact position
 
+// Fixed-pool 3D SDF Entities (Clock-Leech, Tape-Worm, Sub-Warden, Boss), Jump Pads, Shockwave & Sky Beacon
+uniform vec4 u_entPosR[6];    // xyz = world pos, w = radius (<= 0 inactive)
+uniform vec4 u_entMeta[6];    // x = type (1..5), y = dmg (0..1), z = flash/stun, w = charge/carve
+uniform vec4 u_padPos[2];     // xyz = world pos, w = radius
+uniform vec4 u_shockwave;     // xz = center, y = radius, w = intensity (0..1)
+uniform vec4 u_beacon;        // xz = world center, y = active (0/1), w = pulse
+
 uniform vec3 u_colBg;
 uniform vec3 u_colMain;
 uniform vec3 u_colAccent;
@@ -937,6 +944,115 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
+  // 4. Fixed-pool 3D SDF Enemies (cheap bounding-sphere early-out per entity)
+  for (int i = 0; i < 6; i++) {
+    float r = u_entPosR[i].w;
+    if (r <= 0.01) continue;
+    vec3 q = worldP - u_entPosR[i].xyz;
+    float dBound = length(q) - r * 1.75;
+    if (dBound >= bestD) continue;
+
+    int etype = int(u_entMeta[i].x + 0.5);
+    float dmg = u_entMeta[i].y;
+    float chargeOrCarve = u_entMeta[i].w;
+    float dE = 100.0;
+
+    if (etype == 1) {
+      // Clock-Leech: spinning bladed octahedron + orbiting beat ring
+      vec3 rq = q;
+      rq.xz = rot2(rq.xz, u_time * (2.6 + dmg * 4.0) + float(i));
+      rq.xy = rot2(rq.xy, u_time * 1.8);
+      vec3 ap = abs(rq);
+      float oct = (ap.x + ap.y + ap.z - r * 1.15) * INV_SQRT3;
+      vec2 tr = vec2(length(rq.xz) - r * 1.18, rq.y);
+      float ring = length(tr) - r * 0.14;
+      dE = min(oct, ring);
+    } else if (etype == 2) {
+      // Tape-Worm: 3-segment smooth-blended metaball serpentine body
+      float ph = u_time * 3.2 + float(i) * 2.0;
+      vec3 q0 = q - vec3(0.0, sin(ph) * 0.12, 0.0);
+      vec3 q1 = q - vec3(sin(ph) * r * 0.85, 0.0, cos(ph) * r * 0.85);
+      vec3 q2 = q + vec3(sin(ph + 1.1) * r * 0.9, -0.06, cos(ph + 1.1) * r * 0.9);
+      float s0 = length(q0) - r * 0.72;
+      float s1 = length(q1) - r * 0.58;
+      float s2 = length(q2) - r * 0.46;
+      dE = smin(smin(s0, s1, 0.24), s2, 0.22);
+    } else if (etype == 3) {
+      // Sub-Warden: beveled obsidian monolith + kick-charging hovering crown halo
+      vec3 mq = q;
+      mq.xz = rot2(mq.xz, u_time * 0.6 + float(i));
+      vec3 b = abs(mq) - vec3(r * 0.62, r * 1.18, r * 0.62);
+      float body = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.06;
+      vec3 cq = mq - vec3(0.0, r * (1.05 + chargeOrCarve * 0.28), 0.0);
+      float crown = length(vec2(length(cq.xz) - r * (0.78 + chargeOrCarve * 0.25), cq.y)) - r * 0.14;
+      dE = min(body, crown);
+    } else if (etype == 4) {
+      // Convergence Boss Core: towering folded polyhedral reactor + twin gyro rings
+      vec3 bq = q;
+      bq.xz = rot2(bq.xz, u_time * 0.75);
+      bq.yz = rot2(bq.yz, u_time * 0.45);
+      vec3 ap = abs(bq);
+      float core = (ap.x + ap.y + ap.z - r * 1.28) * INV_SQRT3;
+      float r1 = length(vec2(length(bq.xz) - r * 1.38, bq.y)) - r * 0.14;
+      float r2 = length(vec2(length(bq.xy) - r * 1.24, bq.z)) - r * 0.11;
+      dE = min(core, min(r1, r2));
+    } else {
+      // Boss Stem-Limb: orbiting sculpted resonator pylon
+      vec3 lq = q;
+      lq.xz = rot2(lq.xz, -u_time * 1.6 + float(i));
+      vec3 b = abs(lq) - vec3(r * 0.44, r * 0.96, r * 0.44);
+      float pylon = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.05;
+      float orb = length(lq - vec3(0.0, r * 0.85, 0.0)) - r * 0.34;
+      dE = smin(pylon, orb, 0.14);
+    }
+
+    // SDF damage fracture & 2:SUB carving directly on the enemy silhouette (no HP bars!)
+    if (dmg > 0.04) {
+      float jit = sin(q.x * 16.0 + u_time * 18.0) * sin(q.y * 16.0 - u_time * 14.0) * sin(q.z * 16.0);
+      dE += jit * (0.04 + dmg * 0.11);
+    }
+    if (etype != 3 && etype != 4 && chargeOrCarve > 0.05) {
+      float hole = length(q - vec3(0.18, 0.08, -0.15)) - r * (0.35 + chargeOrCarve * 0.38);
+      dE = max(dE, -hole);
+    }
+
+    if (dE < bestD) {
+      bestD = dE;
+      bestId = -10 - i;
+      bestMat = 20 + etype;
+    }
+  }
+
+  // 5. Kick-Synced Jump Pads (2 per sector)
+  for (int p = 0; p < 2; p++) {
+    float pr = u_padPos[p].w;
+    if (pr <= 0.01) continue;
+    vec3 pq = worldP - u_padPos[p].xyz;
+    float dPadBound = length(pq) - (pr + 0.35);
+    if (dPadBound < bestD) {
+      vec2 cv = abs(vec2(length(pq.xz), pq.y)) - vec2(pr, 0.09);
+      float disc = min(max(cv.x, cv.y), 0.0) + length(max(cv, 0.0)) - 0.03;
+      float ring = length(vec2(length(pq.xz) - pr * 0.82, pq.y - 0.09)) - 0.045;
+      float dPad = min(disc, ring);
+      if (dPad < bestD) {
+        bestD = dPad;
+        bestId = -20;
+        bestMat = 26;
+      }
+    }
+  }
+
+  // 6. Expanding Jumpable Sub-Warden / Boss Shockwave Ring
+  if (u_shockwave.w > 0.02) {
+    vec3 sq = worldP - vec3(u_shockwave.x, u_floorH + 0.24, u_shockwave.z);
+    float ringD = length(vec2(length(sq.xz) - u_shockwave.y, sq.y)) - (0.11 + u_shockwave.w * 0.06);
+    if (ringD < bestD) {
+      bestD = ringD;
+      bestId = -21;
+      bestMat = 27;
+    }
+  }
+
   return vec3(bestD, float(bestId), float(bestMat));
 }
 
@@ -1131,6 +1247,33 @@ void main() {
       lit = mix(lit, mix(u_colAccent, u_colMain, 0.45) * (0.48 + rim * 1.15), 0.45);
     }
 
+    // Distinct enemy / jump-pad / shockwave shading (zero UI health bars — read damage right off the SDF!)
+    if (mat >= 21 && mat <= 25) {
+      int ei = clamp(-10 - inst, 0, 5);
+      float dmg = u_entMeta[ei].y;
+      float flashStun = u_entMeta[ei].z;
+      float charge = u_entMeta[ei].w;
+      vec3 eBase = vec3(0.98, 0.26, 0.22); // Clock-Leech crimson
+      if (mat == 22) eBase = vec3(0.76, 0.96, 0.22); // Tape-Worm acid lime
+      else if (mat == 23) eBase = mix(vec3(0.98, 0.56, 0.16), vec3(1.0, 0.18, 0.12), charge); // Sub-Warden amber->hot
+      else if (mat == 24) eBase = vec3(1.0, 0.22, 0.68); // Convergence Boss Core magenta
+      else if (mat == 25) eBase = vec3(0.26, 0.92, 1.0); // Boss Stem-Limb cyan
+
+      float crack = smoothstep(0.62 - dmg * 0.45, 0.95, abs(sin(p.x * 22.0 + p.y * 19.0) * cos(p.z * 21.0)));
+      lit = mix(vec3(0.08, 0.09, 0.11), eBase, 0.42 + rim * 0.55) * (0.35 + diff1 * 1.1 + diff2 * 0.4) * ao;
+      lit += eBase * (rim * (1.25 + u_kickEnv * 0.6) + crack * dmg * 1.6);
+      if (mat == 23 || mat == 24) lit += vec3(1.0, 0.48, 0.18) * charge * (0.55 + rim * 0.9);
+      if (flashStun > 0.05) lit = mix(lit, vec3(1.0, 0.96, 0.85) * 1.65, clamp(flashStun * 0.78, 0.0, 0.9));
+    } else if (mat == 26) {
+      // Kick-Synced Jump Pad concentric pulsing rings
+      float pulse = 0.55 + 0.45 * sin(length(p.xz) * 14.0 - u_time * 12.0);
+      vec3 padCol = mix(vec3(0.18, 0.95, 0.86), vec3(0.95, 0.98, 0.35), pulse);
+      lit = padCol * (0.65 + u_kickEnv * 0.95 + rim * 0.8);
+    } else if (mat == 27) {
+      // Expanding Jumpable Shockwave Ring
+      lit = mix(vec3(1.0, 0.28, 0.16), vec3(1.0, 0.95, 0.62), 0.45 + 0.55 * rim) * (1.35 + u_shockwave.w * 1.2);
+    }
+
     if (u_sectorPulse > 0.01 && inst >= 0) {
       float wave = 1.0 - smoothstep(0.0, 0.45, abs(length(p.xz - u_sectorOrigin.xz) - (1.0 - u_sectorPulse) * 9.0));
       lit += u_colAccent * wave * u_sectorPulse * 0.7;
@@ -1143,6 +1286,25 @@ void main() {
 
   // Add true 3D depth-occluded volumetric weapon beam / traveling wave-packets!
   col += evalVolumetricBeam(ro, rd, didHit ? t : maxT);
+
+  // Distant Convergence Boss Sky Beacon (analytical volumetric vertical spire — zero raymarch cost!)
+  if (u_beacon.y > 0.5) {
+    vec2 toB = u_beacon.xz - ro.xz;
+    vec2 rdXZ = rd.xz;
+    float rdLen2 = max(dot(rdXZ, rdXZ), 1e-5);
+    float tB = dot(toB, rdXZ) / rdLen2;
+    if (tB > 2.0 && (!didHit || tB < t + 1.5)) {
+      vec2 closestXZ = ro.xz + rdXZ * tB;
+      float dAxis = length(closestXZ - u_beacon.xz);
+      float hitY = ro.y + rd.y * tB;
+      if (hitY > u_floorH - 0.5) {
+        float core = exp(-dAxis * 2.2) * 0.95;
+        float halo = exp(-dAxis * 0.42) * 0.32;
+        float fade = exp(-tB * 0.018) * (0.72 + 0.28 * u_beacon.w);
+        col += mix(vec3(1.0, 0.26, 0.72), vec3(0.32, 0.95, 1.0), clamp(hitY * 0.06, 0.0, 1.0)) * (core + halo) * fade;
+      }
+    }
+  }
 
   // ============================================================================
   // TRUE 3D RAYMARCHED VIEW-SPACE FPS WEAPON PASS (LOWER-RIGHT FRUSTUM BOUND)
@@ -1293,6 +1455,12 @@ export class SdfHaecceityRenderer {
     this.hasNeighborB = false;
     this.sectorOriginB = [0, 0, -14];
     this.floorH = -1.5625;
+
+    this.entPosR = new Float32Array(24);
+    this.entMeta = new Float32Array(24);
+    this.padPos = new Float32Array(8);
+    this.shockwaveVec = new Float32Array(4);
+    this.beaconVec = new Float32Array(4);
 
     this.state = {
       x: 0.5,
@@ -1558,6 +1726,14 @@ export class SdfHaecceityRenderer {
     if (pulse > 0) this.state.sectorPulse = pulse;
   }
 
+  setWorldEntities(entPosR, entMeta, padPos, shockwaveVec, beaconVec) {
+    if (entPosR) this.entPosR.set(entPosR);
+    if (entMeta) this.entMeta.set(entMeta);
+    if (padPos) this.padPos.set(padPos);
+    if (shockwaveVec) this.shockwaveVec.set(shockwaveVec);
+    if (beaconVec) this.beaconVec.set(beaconVec);
+  }
+
   setVisual(visual, x, y) {
     this.state.visual = visual;
     this.state.x = x;
@@ -1792,6 +1968,16 @@ export class SdfHaecceityRenderer {
     this.setUniform(this.sdfProg, 'u_beamIntensity', bm.intensity);
     this.setUniform(this.sdfProg, 'u_beamStart', bm.start);
     this.setUniform(this.sdfProg, 'u_beamEnd', bm.end);
+
+    // Bind Fixed-Pool 3D SDF Enemies, Jump Pads, Shockwave & Sky Beacon uniforms
+    const ePosLoc = this.uLoc(this.sdfProg, 'u_entPosR');
+    if (ePosLoc) gl.uniform4fv(ePosLoc, this.entPosR);
+    const eMetaLoc = this.uLoc(this.sdfProg, 'u_entMeta');
+    if (eMetaLoc) gl.uniform4fv(eMetaLoc, this.entMeta);
+    const padLoc = this.uLoc(this.sdfProg, 'u_padPos');
+    if (padLoc) gl.uniform4fv(padLoc, this.padPos);
+    this.setUniform(this.sdfProg, 'u_shockwave', this.shockwaveVec);
+    this.setUniform(this.sdfProg, 'u_beacon', this.beaconVec);
 
     this.setUniform(this.sdfProg, 'u_colBg', pal.a);
     this.setUniform(this.sdfProg, 'u_colMain', pal.b);
