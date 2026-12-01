@@ -27,17 +27,22 @@ import {
   coupleTapeToHaecceityFrame,
   createSceneWithOverrides,
   generateArchetypeChamber,
+  generateSafeChamber,
   hex2,
+  hexToTape,
+  mutateTapeBossPhase,
   pickSurfaceAtNdc,
   probeAcousticChamber,
   scrubInstructionParam,
   sectorHash16,
   stepFpsPlayer,
+  tapeToHex,
 } from '../sdf/sdf-vm.js';
 import { SdfHaecceityAudioBridge } from '../audio/sdf-audio-bridge.js';
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../audio/haecceity-breaks.js';
 import { WavRecorder } from '../audio/wav-recorder.js';
 import { DawEngine } from '../daw/daw-engine.js';
+import { MidiGamepadController } from '../daw/midi-gamepad.js';
 import { WorldEntityManager } from '../game/world-entities.js';
 import { SdfHaecceityRenderer } from '../visual/sdf-renderer.js';
 import { DawConsoleUI } from './daw-console.js';
@@ -147,9 +152,39 @@ class HaecceitySdfApp {
     this.entities = new WorldEntityManager();
     this.daw = new DawEngine();
     this.recorder = new WavRecorder();
+    this.recStems = false;
     this.lastEntityAudioMs = 0;
     this.lastCombatSyncMs = 0;
     this.lastDawUiSyncMs = 0;
+
+    // Kinetic FPS movement state (Dash, Double-Jump / Wall-Bounce, Ground-Slam)
+    this.dashCharges = 2;
+    this.dashRecharge = 0;
+    this.dashFx = 0;
+    this.jumpWasDown = false;
+    this.slamQueued = false;
+    this.fovBoost = 0;
+
+    // Autonomous Cinema / Autopilot & A/B Morph LFO
+    this.cinemaMode = false;
+    this.cinemaMutate = true;
+    this.cinemaTime = 0;
+    this.cinemaMutTimer = 0;
+    this.morphLfo = false;
+    this.morphLfoPhase = 0;
+
+    // Restore persisted Studio Set & optional Shareable Patch URL (`#p=...`)
+    this.daw.loadFromStorage();
+    const sharedPatch = typeof window !== 'undefined' ? this.daw.decodePatchHash(window.location.hash) : null;
+    if (sharedPatch) {
+      this.tape.set(sharedPatch.tape);
+      this.breakCycleIdx = sharedPatch.breakCycleIdx ?? -1;
+      if (sharedPatch.kitIndex !== null) this.soundCfg.kitIndex = sharedPatch.kitIndex;
+      if (sharedPatch.kickRecipe !== null) this.soundCfg.kickRecipe = sharedPatch.kickRecipe;
+      if (sharedPatch.bpmLock !== null) this.daw.setBpmLock(sharedPatch.bpmLock);
+      this.scene = createSceneWithOverrides(sharedPatch.seed16, { archetype: sharedPatch.archetype });
+      this.currentSector.scene = this.scene;
+    }
 
     this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
     this.entities.enterSector(0, 0, this.worldSeed, -1.65);
@@ -161,7 +196,28 @@ class HaecceitySdfApp {
       onHaecceityTelemetry: (t) => this.renderer.updateHaecceityTelemetry(t),
       onChamberTelemetry: (t) => this.renderer.updateChamberTelemetry(t),
       onAudioWrite: (ev) => this.onAudioWrite(ev),
-      onRecChunk: (ch) => this.recorder.pushChunk(ch.l, ch.r),
+      onRecChunk: (ch) => this.recorder.pushChunk(ch.l, ch.r, {
+        dryL: ch.dryL,
+        dryR: ch.dryR,
+        wetL: ch.wetL,
+        wetR: ch.wetR,
+      }),
+    });
+
+    this.midiCtrl = new MidiGamepadController({
+      onScenePad: (slot, forceSave) => this.handleSceneSlot(slot, forceSave),
+      onPerfFx: (patch) => this.applyPerfFx(patch),
+      onToggleFreeze: () => this.applyPerfFx({ freeze: !this.daw.perfFx.freeze }),
+      onReroll: () => this.rerollHaecceityScene(),
+      onSelectWeaponIdx: (idx) => {
+        const tool = PATCH_TOOLS[idx];
+        if (tool) this.selectTool(tool.id);
+      },
+      onStemGain: (stem, val) => {
+        this.daw.setStemGain(stem, val);
+        this.pushMixerGains();
+      },
+      onMorphMix: (val) => this.applyMorphMix(val),
     });
 
     this.dawConsole = new DawConsoleUI(document.getElementById('daw-console'), {
@@ -188,6 +244,16 @@ class HaecceitySdfApp {
         this.syncTapeEverywhere({ forceAudio: true });
       },
       onToggleRec: () => this.toggleWavRecording(),
+      onToggleRecStems: () => { this.recStems = !this.recStems; },
+      onSaveSet: () => { this.daw.saveToStorage(); },
+      onCycleQuality: () => {
+        const order = ['auto', 'crisp', 'retro'];
+        const next = order[(order.indexOf(this.renderer.qualityMode) + 1) % order.length];
+        this.renderer.setQualityMode(next);
+      },
+      onCopyShareUrl: () => this.copySharePatchUrl(),
+      onPerfFx: (patch) => this.applyPerfFx(patch),
+      onToggleFreeze: () => this.applyPerfFx({ freeze: !this.daw.perfFx.freeze }),
       onStemGain: (stem, val) => {
         this.daw.setStemGain(stem, val);
         this.pushMixerGains();
@@ -220,6 +286,103 @@ class HaecceitySdfApp {
       onClearPath: () => {
         this.daw.clearPathLooper();
       },
+      onDropTotem: () => this.dropTotemAtAim(),
+      onClearTotems: () => {
+        this.daw.clearTotems();
+        this.audio.sendChamber({ type: 'totems', totems: [] });
+      },
+      onTriggerSonar: () => this.triggerSonarPing(),
+      onSpawnPortal: () => {
+        const basis = this.cam.mode === 'fps'
+          ? [this.cam.pos[0] + Math.sin(this.cam.yaw) * 3.2, (this.renderer.floorH ?? -1.5625) + 1.25, this.cam.pos[2] - Math.cos(this.cam.yaw) * 3.2]
+          : [this.sectorOrigin[0], (this.renderer.floorH ?? -1.5625) + 1.25, this.sectorOrigin[2]];
+        this.entities.spawnManualPortal(basis[0], basis[1], basis[2], this.sectorCoords[0], this.sectorCoords[1]);
+        this.audio.sendChamber({ type: 'combatEvent', kind: 10, pan: 0 });
+      },
+      // VM // HEX Live-Coder callbacks
+      onLoadPreset: (idx) => {
+        const p = CHAMBER_PRESETS[idx];
+        if (!p) return;
+        this.pushUndoSnapshot();
+        this.tape.set(p.tape);
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.75, snap: true });
+      },
+      onRandomizeChamber: () => {
+        this.pushUndoSnapshot();
+        this.tape.set(generateSafeChamber(Math.floor(Math.random() * 0x10000)));
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.85, snap: true });
+      },
+      onCopyTapeHex: () => {
+        const hex = tapeToHex(this.tape);
+        try { navigator.clipboard?.writeText(hex); } catch (_) {}
+      },
+      onLoadTapeHex: (hexStr) => {
+        const parsed = hexToTape(hexStr);
+        if (!parsed) return false;
+        this.pushUndoSnapshot();
+        this.tape.set(parsed);
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.9, snap: true });
+        return true;
+      },
+      onVmCycleOp: (instIdx, dir) => {
+        if (instIdx <= 1) return; // keep floor anchor safe
+        this.pushUndoSnapshot();
+        const off = instIdx * 4;
+        const nextOp = ((this.tape[off] & 0x0f) + dir + 16) % 16;
+        this.tape[off] = (instIdx <= 6 && nextOp === OP.SUB) ? OP.UNION : nextOp;
+        this.writeInst = instIdx;
+        this.writeFlash = 0.85;
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.5 });
+      },
+      onVmSetByte: (instIdx, slot, val) => {
+        this.tape[instIdx * 4 + slot] = clamp(val | 0, 0, 255);
+        this.writeInst = instIdx;
+        this.writeFlash = 0.65;
+        this.syncTapeEverywhere({ forceAudio: false, pulse: 0.25 });
+      },
+      // MORPH // AUTO // MIDI callbacks
+      onCaptureMorph: (which) => {
+        this.daw.captureMorphDeck(which, {
+          tape: this.tape,
+          seed16: this.scene.seed16,
+          archetype: this.scene.tempoArchetype,
+          breakCycleIdx: this.breakCycleIdx,
+          soundCfg: this.soundCfg,
+          weaponMod: this.weaponMod,
+        });
+      },
+      onMorphMix: (val) => this.applyMorphMix(val),
+      onToggleMorphLfo: () => { this.morphLfo = !this.morphLfo; },
+      onToggleCinema: () => {
+        this.cinemaMode = !this.cinemaMode;
+        if (this.cinemaMode && document.pointerLockElement) document.exitPointerLock?.();
+      },
+      onToggleCinemaMutate: () => { this.cinemaMutate = !this.cinemaMutate; },
+      onConnectMidi: () => { void this.midiCtrl.connectMidi(); },
+      onExportSetJson: () => {
+        const json = JSON.stringify(this.daw.serializeSet(), null, 2);
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `haecceity-sdf-set-${Date.now()}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      },
+      onImportSetJson: (text) => {
+        try {
+          const ok = this.daw.deserializeSet(JSON.parse(text));
+          if (ok) {
+            this.pushMixerGains();
+            this.syncTapeEverywhere({ forceAudio: true, pulse: 0.5 });
+          }
+          return ok;
+        } catch (_) {
+          return false;
+        }
+      },
     });
 
     this.setupAudioUnlock();
@@ -235,7 +398,8 @@ class HaecceitySdfApp {
       this.entities.entMeta,
       this.entities.padPos,
       this.entities.shockwaveVec,
-      this.entities.beaconVec
+      this.entities.beaconVec,
+      this.entities.portalVec
     );
     this.syncTapeEverywhere({ forceAudio: true, pulse: 0, snap: true });
     this.startLoop();
@@ -299,9 +463,10 @@ class HaecceitySdfApp {
   }
 
   computeBlendedCoupled() {
+    const orbPos = this.daw?.pathLooper?.mode === 'playing' ? this.daw.pathLooper.orbPos : null;
     const a = coupleTapeToHaecceityFrame(
       this.scene, this.tape, this.cam, this.chamber, this.soundCfg,
-      { aimHit: this.hoverHit, weaponMod: this.weaponMod }
+      { aimHit: this.hoverHit, weaponMod: this.weaponMod, pathOrbPos: orbPos }
     );
     this.morphWash = 0;
 
@@ -323,7 +488,7 @@ class HaecceitySdfApp {
       if (blendT > 0.01) {
         const b = coupleTapeToHaecceityFrame(
           this.neighborSector.scene, this.neighborSector.tape, this.cam, this.chamber, this.soundCfg,
-          { aimHit: this.hoverHit, weaponMod: this.weaponMod }
+          { aimHit: this.hoverHit, weaponMod: this.weaponMod, pathOrbPos: orbPos }
         );
         const frame = blendHaecceityFrames(a.frame, b.frame, blendT);
         const lerp = (u, v) => u + (v - u) * blendT;
@@ -462,9 +627,147 @@ class HaecceitySdfApp {
     } else {
       this.audio.sendChamber({ type: 'record', active: false });
       setTimeout(() => {
-        const wavBytes = this.recorder.stopAndEncode();
-        if (wavBytes) this.recorder.triggerDownload(wavBytes, 'haecceity-sdf');
+        if (this.recStems) {
+          const stems = this.recorder.stopAndEncodeStems();
+          if (stems?.master) this.recorder.triggerDownload(stems.master, 'haecceity-sdf-master');
+          if (stems?.dry) setTimeout(() => this.recorder.triggerDownload(stems.dry, 'haecceity-sdf-dry'), 160);
+          if (stems?.wet) setTimeout(() => this.recorder.triggerDownload(stems.wet, 'haecceity-sdf-chamber'), 320);
+        } else {
+          const wavBytes = this.recorder.stopAndEncode();
+          if (wavBytes) this.recorder.triggerDownload(wavBytes, 'haecceity-sdf');
+        }
       }, 60);
+    }
+  }
+
+  applyPerfFx(patch) {
+    const fx = this.daw.setPerfFx(patch);
+    this.audio.sendChamber({ type: 'perfFx', ...fx, bpm: this.coupled.frame.bpm });
+    this.audio.setPerfBypassDry(this.daw.isPerfInsertActive());
+  }
+
+  applyMorphMix(val) {
+    const res = this.daw.setMorphMix(val);
+    if (!res) return;
+    this.tape.set(res.tape);
+    this.syncTapeEverywhere({ forceAudio: false, pulse: 0.25 });
+  }
+
+  copySharePatchUrl() {
+    const hash = this.daw.encodePatchHash({
+      tape: this.tape,
+      seed16: this.scene.seed16,
+      archetype: this.scene.tempoArchetype,
+      breakCycleIdx: this.breakCycleIdx,
+      kitIndex: this.soundCfg.kitIndex,
+      kickRecipe: this.soundCfg.kickRecipe,
+    });
+    try {
+      window.history.replaceState(null, '', hash);
+      navigator.clipboard?.writeText(window.location.href);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  dropTotemAtAim() {
+    const rect = document.getElementById('hud-canvas').getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
+    const existing = this.daw.pickTotemAtNdc(this.cam, 0, 0, aspect);
+    if (existing) {
+      this.daw.editTotem(existing.index, 'mutate');
+      this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 170 });
+      return;
+    }
+    const hit = this.pickCenterCrosshair();
+    let pos;
+    if (hit?.hit && hit.t < 9.5) {
+      pos = [hit.pos[0], Math.max((this.renderer.floorH ?? -1.5625) + 0.65, hit.pos[1] + 0.35), hit.pos[2]];
+    } else {
+      const sy = Math.sin(this.cam.yaw || 0);
+      const cy = Math.cos(this.cam.yaw || 0);
+      pos = [this.cam.pos[0] + sy * 3.0, (this.renderer.floorH ?? -1.5625) + 1.05, this.cam.pos[2] - cy * 3.0];
+    }
+    this.daw.placeTotem(pos);
+    this.hud.weapons.fire('mutate', pos);
+    this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 185 });
+    this.audio.sendChamber({ type: 'totems', totems: this.daw.getTotemAudioCues(this.cam) });
+  }
+
+  fireWeaponAtTotem(totemHit, toolId, { alt = false } = {}) {
+    this.daw.editTotem(totemHit.index, toolId, { alt });
+    this.hud.weapons.fire(toolId, totemHit.pos, { alt });
+    this.audio.sendChamber({ type: 'weaponFire', weapon: (WEAPON_DEFS[toolId] || WEAPON_DEFS.mutate).idx, param: 150, alt });
+    this.audio.sendChamber({ type: 'totems', totems: this.daw.getTotemAudioCues(this.cam) });
+  }
+
+  triggerSonarPing() {
+    this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+    this.renderer.triggerSonarPing(this.cam.pos);
+    this.hud.triggerSonarNodes(this.chamber.rays);
+    this.audio.sendChamber({ type: 'combatEvent', kind: 9, pan: 0 });
+  }
+
+  triggerDash() {
+    if (this.cam.mode !== 'fps' || this.dashCharges <= 0) return;
+    this.dashCharges--;
+    this.dashFx = 1.0;
+    this.fovBoost = Math.max(this.fovBoost, 0.16);
+    const keyFwd = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0)
+                 - (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+    const keyStrafe = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+    let fwd = clamp(keyFwd + this.touchMove.fwd, -1, 1);
+    let strafe = clamp(keyStrafe + this.touchMove.strafe, -1, 1);
+    if (Math.abs(fwd) < 0.1 && Math.abs(strafe) < 0.1) fwd = 1;
+    const sy = Math.sin(this.cam.yaw || 0);
+    const cy = Math.cos(this.cam.yaw || 0);
+    let dx = sy * fwd + cy * strafe;
+    let dz = -cy * fwd + sy * strafe;
+    const dl = Math.hypot(dx, dz) || 1;
+    this.cam.dashVel = [(dx / dl) * 15.5, 0, (dz / dl) * 15.5];
+    this.audio.sendChamber({ type: 'combatEvent', kind: 6, pan: 0 });
+    this.audio.sendHaecceity({ type: 'trigDrum', slot: 3, vel: 0.95 });
+  }
+
+  warpViaPortal(portal) {
+    if (!portal) return;
+    this.cam.pos = [portal.targetSx * SECTOR_SIZE, -0.68, portal.targetSz * SECTOR_SIZE + 3.6];
+    this.cam.velY = 2.2;
+    this.fovBoost = 0.28;
+    this.audio.sendChamber({ type: 'combatEvent', kind: 10, pan: 0 });
+    this.audio.sendChamber({ type: 'sectorBridge', amount: 0.85 });
+    this.checkSectorTransition();
+  }
+
+  stepCinemaMode(dt) {
+    this.cinemaTime += dt;
+    this.cam.mode = 'fps';
+    const t = this.cinemaTime;
+    const radius = 3.8 + Math.sin(t * 0.24) * 1.4;
+    const ang = t * 0.28;
+    const targetX = this.sectorOrigin[0] + Math.sin(ang) * radius;
+    const targetZ = this.sectorOrigin[2] + Math.cos(ang) * radius;
+    const targetY = (this.renderer.floorH ?? -1.5625) + 1.35 + Math.sin(t * 0.42) * 0.55;
+    this.cam.pos[0] += (targetX - this.cam.pos[0]) * Math.min(1, dt * 1.8);
+    this.cam.pos[1] += (targetY - this.cam.pos[1]) * Math.min(1, dt * 1.8);
+    this.cam.pos[2] += (targetZ - this.cam.pos[2]) * Math.min(1, dt * 1.8);
+    // Smoothly gaze toward sector center
+    const lookDx = this.sectorOrigin[0] - this.cam.pos[0];
+    const lookDz = this.sectorOrigin[2] - this.cam.pos[2];
+    this.cam.yaw = Math.atan2(lookDx, -lookDz);
+    this.cam.pitch = Math.sin(t * 0.35) * 0.22;
+
+    if (this.cinemaMutate && this.playing) {
+      this.cinemaMutTimer += dt;
+      if (this.cinemaMutTimer >= 6.5) {
+        this.cinemaMutTimer = 0;
+        const slot = 8 + Math.floor(Math.random() * 12);
+        applyPatchTool(this.tape, slot, Math.random() < 0.5 ? 'mutate' : 'warp');
+        this.writeInst = slot;
+        this.writeFlash = 0.85;
+        this.syncTapeEverywhere({ forceAudio: true, pulse: 0.5 });
+      }
     }
   }
 
@@ -608,7 +911,13 @@ class HaecceitySdfApp {
 
   fireWeaponAtEnemy(entHit, toolId, { alt = false, dt = 0 } = {}) {
     const wDef = WEAPON_DEFS[toolId] || WEAPON_DEFS.mutate;
-    const res = this.entities.hitEnemy(entHit.entity, toolId, { alt, dt });
+    const onBeat = dt === 0 && this.playing && this.daw.isOnBeatWindow(0.24);
+    const res = this.entities.hitEnemy(entHit.entity, toolId, { alt, dt, onBeat });
+
+    if (res.onBeatCrit) {
+      this.hud.triggerCritFlash();
+      this.audio.sendChamber({ type: 'combatEvent', kind: 9, pan: 0 });
+    }
 
     if (dt === 0) {
       this.hud.weapons.fire(toolId, entHit.pos, { alt, excisionComplete: res.killed });
@@ -621,14 +930,24 @@ class HaecceitySdfApp {
       this.audio.sendChamber({ type: 'combatEvent', kind: 4, pan: 0 });
     }
 
+    // Multi-Phase Convergence Boss: shattering a stem-limb morphs the 3D arena architecture!
+    if (res.limbKilled) {
+      mutateTapeBossPhase(this.tape, res.limbIdx);
+      this.renderer.setTape(this.tape);
+      this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.92);
+    }
+
     // Immediate musical feedback on Haecceity's drum/kick engine!
     if (res.killed) {
       this.audio.sendHaecceity({ type: 'trigKick', vel: 1.18 });
       this.audio.sendHaecceity({ type: 'trigDrum', slot: 1, vel: 1.0 });
       this.audio.sendHaecceity({ type: 'trigDrum', slot: 7, vel: 0.95 });
       this.renderer.setSector(this.sectorOrigin, this.worldSeed, res.bossKilled ? 1.0 : 0.55);
+      if (res.portalOpened) {
+        this.audio.sendChamber({ type: 'combatEvent', kind: 10, pan: 0 });
+      }
     } else if (dt === 0) {
-      this.audio.sendHaecceity({ type: 'trigDrum', slot: toolId === 'carve' ? 0 : (toolId === 'xor' ? 3 : 1), vel: 0.92 });
+      this.audio.sendHaecceity({ type: 'trigDrum', slot: toolId === 'carve' ? 0 : (toolId === 'xor' ? 3 : 1), vel: res.onBeatCrit ? 1.08 : 0.92 });
     }
 
     this.coupled = this.computeBlendedCoupled();
@@ -1052,14 +1371,18 @@ class HaecceitySdfApp {
 
       if (this.pointerLocked) {
         const rect = hudCanvas.getBoundingClientRect();
-        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, 0, 0, rect.width / Math.max(1, rect.height));
+        const aspect = rect.width / Math.max(1, rect.height);
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, 0, 0, aspect);
+        const totemHit = this.daw.pickTotemAtNdc(this.cam, 0, 0, aspect);
         const entHit = this.pickEnemyCenter();
         const hit = this.pickCenterCrosshair();
         if (isContinuousWeapon(this.activeTool, e.button)) {
           this.holdFire = { btn: e.button, toolId: this.activeTool, alt, accumScrub: 0 };
           return;
         }
-        if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
+        if (totemHit && (!entHit || totemHit.t <= entHit.t)) {
+          this.fireWeaponAtTotem(totemHit, this.activeTool, { alt });
+        } else if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
           this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
         } else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
           this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
@@ -1161,12 +1484,16 @@ class HaecceitySdfApp {
       if (!dragged && !wasHold) {
         const alt = downBtn === 2;
         const rect = hudCanvas.getBoundingClientRect();
+        const aspect = rect.width / Math.max(1, rect.height);
         const ndcX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
         const ndcY = 1 - ((e.clientY - rect.top) / Math.max(1, rect.height)) * 2;
-        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, ndcX, ndcY, rect.width / Math.max(1, rect.height));
+        const totemHit = this.daw.pickTotemAtNdc(this.cam, ndcX, ndcY, aspect);
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, ndcX, ndcY, aspect);
         const entHit = this.pickEnemyAtClientPos(e.clientX, e.clientY);
         const hit = this.pickAtClientPos(e.clientX, e.clientY);
-        if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
+        if (totemHit && (!entHit || totemHit.t <= entHit.t)) {
+          this.fireWeaponAtTotem(totemHit, this.activeTool, { alt });
+        } else if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) {
           this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
         } else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) {
           this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
@@ -1284,6 +1611,27 @@ class HaecceitySdfApp {
       } else if (e.key >= '1' && e.key <= '6') {
         const tool = PATCH_TOOLS[Number(e.key) - 1];
         if (tool) this.selectTool(tool.id);
+      } else if (e.code === 'Digit7' && !e.shiftKey) {
+        this.applyPerfFx({ tapeStop: true });
+      } else if (e.code === 'Digit8' && !e.shiftKey) {
+        this.applyPerfFx({ beatRepeatDiv: 16 });
+      } else if (e.code === 'Digit9' && !e.shiftKey) {
+        this.applyPerfFx({ freeze: !this.daw.perfFx.freeze });
+      } else if (e.code === 'Digit0' && !e.shiftKey) {
+        this.applyPerfFx({ djFilter: -0.72 });
+      } else if (e.code === 'KeyX') {
+        if (!e.repeat) this.triggerDash();
+      } else if (e.code === 'KeyC') {
+        if (!e.repeat) this.slamQueued = true;
+      } else if (e.code === 'KeyY') {
+        if (!e.repeat) this.dropTotemAtAim();
+      } else if (e.code === 'KeyI') {
+        if (!e.repeat) this.triggerSonarPing();
+      } else if (e.code === 'KeyH') {
+        if (!e.repeat) {
+          this.cinemaMode = !this.cinemaMode;
+          if (this.cinemaMode && document.pointerLockElement) document.exitPointerLock?.();
+        }
       } else if (e.code === 'KeyO') {
         this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
         this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 140 });
@@ -1337,6 +1685,9 @@ class HaecceitySdfApp {
 
     window.addEventListener('keyup', (e) => {
       this.keys.delete(e.code);
+      if (e.code === 'Digit7') this.applyPerfFx({ tapeStop: false });
+      else if (e.code === 'Digit8') this.applyPerfFx({ beatRepeatDiv: 0 });
+      else if (e.code === 'Digit0') this.applyPerfFx({ djFilter: 0 });
     });
   }
 
@@ -1359,24 +1710,102 @@ class HaecceitySdfApp {
     let moved = false;
     this.moveSpeed = 0;
 
+    // Recharge kinetic dash charges smoothly (2 charges max, 1.35s per charge)
+    if (this.dashCharges < 2) {
+      this.dashRecharge += dt;
+      if (this.dashRecharge >= 1.35) {
+        this.dashRecharge = 0;
+        this.dashCharges = Math.min(2, this.dashCharges + 1);
+      }
+    }
+    this.dashFx = Math.max(0, this.dashFx - dt * 3.4);
+    this.fovBoost *= Math.exp(-dt * 6.5);
+
+    if (this.cinemaMode) {
+      this.stepCinemaMode(dt);
+      this.checkSectorTransition();
+      const now = performance.now();
+      if (now - this.lastProbeMs > 64) {
+        this.lastProbeMs = now;
+        this.chamber = probeAcousticChamber(this.tape, this.cam, this.sectorOrigin);
+        this.coupled = this.computeBlendedCoupled();
+        this.renderer.setVisual(this.coupled.frame.visual, this.coupled.x, this.coupled.y);
+        this.pushAudioState(false, 0);
+      }
+      return;
+    }
+
+    // Poll HTML5 Gamepad seamlessly alongside keyboard/mouse
+    const gp = this.midiCtrl.pollGamepad();
+    if (gp.connected) {
+      if (Math.abs(gp.lookX) > 0.01) { this.cam.yaw += gp.lookX * 2.4 * dt; moved = true; }
+      if (Math.abs(gp.lookY) > 0.01) { this.cam.pitch = clamp(this.cam.pitch - gp.lookY * 2.0 * dt, -1.22, 1.22); moved = true; }
+      if (gp.dashPressed) this.triggerDash();
+      if (gp.slamPressed) this.slamQueued = true;
+      if (gp.nextWeapon || gp.prevWeapon) {
+        const curIdx = PATCH_TOOLS.findIndex((t) => t.id === this.activeTool);
+        const nextTool = PATCH_TOOLS[(curIdx + (gp.nextWeapon ? 1 : PATCH_TOOLS.length - 1)) % PATCH_TOOLS.length];
+        if (nextTool) this.selectTool(nextTool.id);
+      }
+      if (gp.firePressed || gp.altPressed) {
+        const alt = !!gp.altPressed;
+        const rect = document.getElementById('hud-canvas').getBoundingClientRect();
+        const aspect = rect.width / Math.max(1, rect.height);
+        const totemHit = this.daw.pickTotemAtNdc(this.cam, 0, 0, aspect);
+        const pillarHit = this.daw.pickStepPillarAtNdc(this.cam, 0, 0, aspect);
+        const entHit = this.pickEnemyCenter();
+        const hit = this.pickCenterCrosshair();
+        if (totemHit && (!entHit || totemHit.t <= entHit.t)) this.fireWeaponAtTotem(totemHit, this.activeTool, { alt });
+        else if (pillarHit && (!entHit || pillarHit.t <= entHit.t)) this.fireWeaponAtStepPillar(pillarHit, this.activeTool, { alt });
+        else if (entHit && (!hit.hit || entHit.t <= hit.t + 0.35)) this.fireWeaponAtEnemy(entHit, this.activeTool, { alt });
+        else if (hit.hit && hit.inst >= 0) this.fireWeaponAt(hit.inst, this.activeTool, hit.pos, { alt, targetSector: hit.sector || 0 });
+      }
+    }
+
     if (this.cam.mode === 'fps') {
       const keyFwd = (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0)
                    - (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
       const keyStrafe = (this.keys.has('KeyD') ? 1 : 0)
                       - (this.keys.has('KeyA') ? 1 : 0);
-      const fwd = clamp(keyFwd + this.touchMove.fwd, -1, 1);
-      const strafe = clamp(keyStrafe + this.touchMove.strafe, -1, 1);
+      const fwd = clamp(keyFwd + this.touchMove.fwd + gp.fwd, -1, 1);
+      const strafe = clamp(keyStrafe + this.touchMove.strafe + gp.strafe, -1, 1);
       if (this.keys.has('ArrowLeft')) { this.cam.yaw -= 1.8 * dt; moved = true; }
       if (this.keys.has('ArrowRight')) { this.cam.yaw += 1.8 * dt; moved = true; }
-      const jump = this.keys.has('Space') || this.touchMove.jump;
+      const jump = this.keys.has('Space') || this.touchMove.jump || gp.jump;
+      const jumpPressed = (jump && !this.jumpWasDown) || gp.jumpPressed;
+      this.jumpWasDown = jump;
       const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
       const fly = (this.keys.has('KeyU') ? 1 : 0) - (this.keys.has('KeyQ') ? 1 : 0);
+      const slam = this.slamQueued;
+      this.slamQueued = false;
 
       const prevX = this.cam.pos[0], prevY = this.cam.pos[1], prevZ = this.cam.pos[2];
-      const phys = stepFpsPlayer(this.tape, this.cam, { fwd, strafe, jump, sprint, fly }, dt, this.sectorOrigin, this.getNeighborRef());
+      const phys = stepFpsPlayer(
+        this.tape, this.cam,
+        { fwd, strafe, jump, jumpPressed, sprint, fly, slam },
+        dt, this.sectorOrigin, this.getNeighborRef()
+      );
       const horizDist = Math.hypot(this.cam.pos[0] - prevX, this.cam.pos[2] - prevZ);
       const stepDist = Math.hypot(horizDist, this.cam.pos[1] - prevY);
       this.moveSpeed = stepDist / Math.max(0.004, dt);
+
+      if (phys.wallBounced || phys.doubleJumped) {
+        this.fovBoost = Math.max(this.fovBoost, 0.12);
+        this.audio.sendChamber({ type: 'combatEvent', kind: 7, pan: 0 });
+        this.audio.sendHaecceity({ type: 'trigDrum', slot: phys.wallBounced ? 5 : 4, vel: 0.88 });
+      }
+      if (phys.slammed) {
+        const slamRes = this.entities.triggerPlayerSlam(this.cam.pos[0], this.cam.pos[2], this.renderer.floorH ?? -1.5625);
+        this.fovBoost = Math.max(this.fovBoost, 0.20);
+        this.audio.sendChamber({ type: 'combatEvent', kind: 8, pan: 0 });
+        this.audio.sendHaecceity({ type: 'trigKick', vel: 1.25 });
+        this.renderer.setSector(this.sectorOrigin, this.worldSeed, 0.72);
+        if (slamRes.hits > 0) {
+          this.hud.triggerCritFlash();
+          this.coupled = this.computeBlendedCoupled();
+          this.pushAudioState(true, 1.0);
+        }
+      }
 
       if (phys.grounded && horizDist > 0.001) {
         this.walkDistAccum += horizDist;
@@ -1431,10 +1860,19 @@ class HaecceitySdfApp {
         this.weaponMod.xorSurge = Math.max(0, this.weaponMod.xorSurge - dt * 0.36);
       }
 
+      // Optional 4-bar Auto-LFO breathing on Dual-Chamber A/B Morph Crossfader
+      if (this.morphLfo && this.daw.morph.active && this.playing) {
+        const bpm = this.coupled.frame.bpm || 140;
+        const barSec = (60 / bpm) * 4;
+        this.morphLfoPhase = (this.morphLfoPhase + dt / (barSec * 4)) % 1;
+        const mixVal = 0.5 - 0.5 * Math.cos(this.morphLfoPhase * Math.PI * 2);
+        this.applyMorphMix(mixVal);
+      }
+
       this.updateHoldBeam(dt);
       this.updateCameraKeyboard(dt);
 
-      // Update SDF Enemies, Jump Pads, Shockwaves, Bosses & 3D Spatial Audio Cues
+      // Update SDF Enemies, Jump Pads, Shockwaves, Bosses, Portals & 3D Spatial Audio Cues
       const entTick = this.entities.update(dt, now * 0.001, this.cam, {
         kickEnv: this.renderer.state?.kickEnv || 0,
         floorH: this.renderer.floorH ?? -1.5625,
@@ -1446,6 +1884,7 @@ class HaecceitySdfApp {
           this.renderer.triggerWeaponReaction({ inst: res.inst, weaponIdx: 5, hitPos: [worm.x, worm.y, worm.z] });
         },
         onJumpPad: () => {
+          this.fovBoost = Math.max(this.fovBoost, 0.16);
           this.audio.sendChamber({ type: 'combatEvent', kind: 1, pan: 0 });
           this.audio.sendHaecceity({ type: 'trigDrum', slot: 4, vel: 0.92 });
         },
@@ -1457,16 +1896,18 @@ class HaecceitySdfApp {
           this.audio.sendChamber({ type: 'combatEvent', kind: 5, pan: 0 });
           this.weaponMod.xorSurge = Math.max(this.weaponMod.xorSurge, 0.72);
         },
+        onPortalWarp: (portal) => this.warpViaPortal(portal),
       });
       this.renderer.setWorldEntities(
         this.entities.entPosR,
         this.entities.entMeta,
         this.entities.padPos,
         this.entities.shockwaveVec,
-        this.entities.beaconVec
+        this.entities.beaconVec,
+        this.entities.portalVec
       );
 
-      // Update Studio DAW clock, Bar-Quantized Scene Banks, 3D Step Ring & Automation Path Looper
+      // Update Studio DAW clock, Bar-Quantized Scene Banks, 3D Step Ring, Path Looper & Totems
       const dawTick = this.daw.update(dt, this.playing, this.cam, this.weaponMod, {
         onBarQuantizedScene: (_slot, restored) => this.applyRestoredScene(restored),
       });
@@ -1478,10 +1919,37 @@ class HaecceitySdfApp {
         this.daw.stepRingMetaVec,
         this.daw.stepHeightsArr,
         this.daw.pathOrbVec,
-        this.daw.pathNodesArr
+        this.daw.pathNodesArr,
+        this.daw.totemPosTypeArr,
+        this.daw.totemMetaArr
       );
+
+      const beatPhase = this.daw.getBeatPhase();
+      this.renderer.setAtmosphere({
+        beatPhase,
+        comboNorm: clamp((this.entities.combo || 0) / 12, 0, 1),
+        dashFx: this.dashFx,
+        freezeFx: this.daw.perfFx.freeze ? 1.0 : 0.0,
+        screenShake: this.entities.screenShake || 0,
+        fovBoost: this.fovBoost,
+      });
+
+      this.hud.setState({
+        beatPhase,
+        onBeatNow: this.playing && this.daw.isOnBeatWindow(0.22),
+        combo: this.entities.combo || 0,
+        dashCharges: this.dashCharges,
+        cinemaMode: this.cinemaMode,
+      });
+
       if (this.dawConsole?.isOpen && now - this.lastDawUiSyncMs >= 50) {
         this.lastDawUiSyncMs = now;
+        const rayInstSet = new Set();
+        if (this.chamber?.rays) {
+          for (const r of this.chamber.rays) {
+            if (r.hit && r.inst >= 0) rayInstSet.add(r.inst);
+          }
+        }
         this.dawConsole.sync({
           daw: this.daw,
           playing: this.playing,
@@ -1489,14 +1957,27 @@ class HaecceitySdfApp {
           kitIndex: this.coupled.frame.kitIndex ?? 0,
           recording: this.recorder.recording,
           recSec: this.recorder.getDurationSec(),
+          recStems: this.recStems,
           breakName: this.coupled.frame.breakName || 'AUTO',
+          qualityMode: this.renderer.qualityMode,
+          tape: this.tape,
+          hoverInst: this.hoverHit?.hit ? this.hoverHit.inst : -1,
+          writeInst: this.writeFlash > 0.15 ? this.writeInst : -1,
+          rayInstSet,
+          cinemaMode: this.cinemaMode,
+          cinemaMutate: this.cinemaMutate,
+          morphLfo: this.morphLfo,
+          midiCtrl: this.midiCtrl,
         });
       }
       if (this.playing && now - this.lastEntityAudioMs >= 50) {
         this.lastEntityAudioMs = now;
         this.audio.sendChamber({ type: 'enemyCues', cues: entTick.spatialCues });
+        if (this.daw.totems.length > 0) {
+          this.audio.sendChamber({ type: 'totems', totems: this.daw.getTotemAudioCues(this.cam) });
+        }
       }
-      if (this.playing && (entTick.combatState.hasEnemies || entTick.combatState.overclock > 0.05) && now - this.lastCombatSyncMs >= 160) {
+      if (this.playing && (entTick.combatState.hasEnemies || entTick.combatState.overclock > 0.05 || this.daw.pathLooper.mode === 'playing') && now - this.lastCombatSyncMs >= 160) {
         this.lastCombatSyncMs = now;
         this.coupled = this.computeBlendedCoupled();
         this.pushAudioState(false, 0);

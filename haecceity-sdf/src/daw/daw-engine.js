@@ -12,10 +12,13 @@
  *     - 3D Automation Path Looper (record walk + weapon automation; glowing playhead orb replays it!)
  */
 
-import { computeCameraBasis } from '../sdf/sdf-vm.js';
+import { computeCameraBasis, hexToTape, morphTapes, tapeToHex } from '../sdf/sdf-vm.js';
 
 export const SCENE_SLOTS = 8;
 export const STEP_COUNT = 16;
+export const MAX_TOTEMS = 4;
+export const TOTEM_NAMES = ['SUB DRONE', 'EUCLID BELL', 'ACID PULSE', 'SHIMMER'];
+const STORAGE_KEY = 'haecceity_sdf_studio_set_v2';
 
 // 5 Editable Lanes mapped to Haecceity's Kick + DrumVoice slots
 export const PATTERN_LANES = [
@@ -90,12 +93,313 @@ export class DawEngine {
       orbPos: [0, 0, 0],
     };
 
+    // Spatial DAW #3: 3D Placeable Sound Totems (up to 4 physical audio emitters in world)
+    this.totems = []; // { x, y, z, type: 0..3, pitch: 0..1 }
+
+    // Live DJ / Breakcore Performance FX state
+    this.perfFx = {
+      tapeStop: false,
+      beatRepeatDiv: 0, // 0, 8, 16, 32
+      djFilter: 0,      // -1..1
+      freeze: false,
+    };
+
+    // Dual-Chamber A/B Morph Crossfader
+    this.morph = {
+      deckA: null,
+      deckB: null,
+      mix: 0,
+      active: false,
+    };
+
     // Pre-allocated uniform buffers for WebGL2 renderer
     this.stepRingOriginVec = new Float32Array(4); // (x, floorH, z, active)
     this.stepRingMetaVec = new Float32Array(4);   // (yaw, currentStep, radius, 0)
     this.stepHeightsArr = new Float32Array(STEP_COUNT);
     this.pathOrbVec = new Float32Array(4);        // (x, y, z, mode: 0/1/2)
     this.pathNodesArr = new Float32Array(8 * 4);  // 8 spline markers
+    this.totemPosTypeArr = new Float32Array(MAX_TOTEMS * 4); // (x, y, z, active ? type+1 : 0)
+    this.totemMetaArr = new Float32Array(MAX_TOTEMS * 4);    // (pitch, pulse, 0, 0)
+  }
+
+  getBeatPhase() {
+    return (this.stepPhase * 0.25) % 1;
+  }
+
+  isOnBeatWindow(tolerance = 0.22) {
+    // Reward firing near quarter-notes OR eighth-notes!
+    const p8 = (this.stepPhase * 0.5) % 1;
+    const dist = Math.min(p8, 1.0 - p8);
+    return dist <= tolerance;
+  }
+
+  isPerfInsertActive() {
+    return !!(this.perfFx.tapeStop || this.perfFx.beatRepeatDiv > 0 || Math.abs(this.perfFx.djFilter) > 0.015);
+  }
+
+  setPerfFx(patch) {
+    if (!patch) return this.perfFx;
+    if (typeof patch.tapeStop === 'boolean') this.perfFx.tapeStop = patch.tapeStop;
+    if (typeof patch.beatRepeatDiv === 'number') this.perfFx.beatRepeatDiv = patch.beatRepeatDiv | 0;
+    if (typeof patch.djFilter === 'number') this.perfFx.djFilter = clamp(patch.djFilter, -1, 1);
+    if (typeof patch.freeze === 'boolean') this.perfFx.freeze = patch.freeze;
+    return this.perfFx;
+  }
+
+  // =========================================================================
+  // SPATIAL DAW #3: 3D PLACEABLE SOUND TOTEMS
+  // =========================================================================
+  placeTotem(pos, type = null) {
+    if (!Array.isArray(pos)) return null;
+    const nextType = typeof type === 'number' ? ((type | 0) & 3) : (this.totems.length % 4);
+    const totem = {
+      x: pos[0],
+      y: pos[1],
+      z: pos[2],
+      type: nextType,
+      pitch: 0.5,
+    };
+    if (this.totems.length >= MAX_TOTEMS) this.totems.shift();
+    this.totems.push(totem);
+    this.packUniforms();
+    return totem;
+  }
+
+  clearTotems() {
+    this.totems = [];
+    this.packUniforms();
+  }
+
+  pickTotemAtNdc(cam, ndcX, ndcY, aspect) {
+    if (this.totems.length === 0) return null;
+    const basis = computeCameraBasis(cam);
+    const ux = ndcX * aspect;
+    const uy = ndcY;
+    let rdx = basis.forward[0] * basis.fovScale + basis.right[0] * ux + basis.up[0] * uy;
+    let rdy = basis.forward[1] * basis.fovScale + basis.right[1] * ux + basis.up[1] * uy;
+    let rdz = basis.forward[2] * basis.fovScale + basis.right[2] * ux + basis.up[2] * uy;
+    const inv = 1 / Math.max(1e-6, Math.hypot(rdx, rdy, rdz));
+    rdx *= inv; rdy *= inv; rdz *= inv;
+
+    const rox = basis.ro[0], roy = basis.ro[1], roz = basis.ro[2];
+    let bestT = 22.0;
+    let bestIdx = -1;
+    let bestPos = null;
+
+    for (let i = 0; i < this.totems.length; i++) {
+      const tm = this.totems[i];
+      const hitR = 0.52;
+      const ocx = rox - tm.x;
+      const ocy = roy - tm.y;
+      const ocz = roz - tm.z;
+      const b = ocx * rdx + ocy * rdy + ocz * rdz;
+      const c = ocx * ocx + ocy * ocy + ocz * ocz - hitR * hitR;
+      const disc = b * b - c;
+      if (disc < 0) continue;
+      const t = -b - Math.sqrt(disc);
+      if (t > 0.2 && t < bestT) {
+        bestT = t;
+        bestIdx = i;
+        bestPos = [rox + rdx * t, roy + rdy * t, roz + rdz * t];
+      }
+    }
+
+    if (bestIdx < 0) return null;
+    return { hit: true, index: bestIdx, totem: this.totems[bestIdx], t: bestT, pos: bestPos };
+  }
+
+  editTotem(idx, toolId, { alt = false } = {}) {
+    if (idx < 0 || idx >= this.totems.length) return { removed: false };
+    const tm = this.totems[idx];
+    if (toolId === 'nop' || (toolId === 'carve' && !alt)) {
+      this.totems.splice(idx, 1);
+      this.packUniforms();
+      return { removed: true };
+    }
+    if (toolId === 'stretch') {
+      tm.pitch = clamp(tm.pitch + (alt ? -0.12 : 0.12), 0, 1);
+    } else {
+      tm.type = (tm.type + (alt ? 3 : 1)) & 3;
+    }
+    this.packUniforms();
+    return { removed: false, totem: tm };
+  }
+
+  getTotemAudioCues(cam) {
+    const camRightX = Math.cos(cam.yaw || 0);
+    const camRightZ = Math.sin(cam.yaw || 0);
+    return this.totems.map((tm) => {
+      const rx = tm.x - cam.pos[0];
+      const rz = tm.z - cam.pos[2];
+      const dist = Math.hypot(rx, tm.y - cam.pos[1], rz);
+      const pan = clamp((rx * camRightX + rz * camRightZ) / Math.max(1.0, Math.hypot(rx, rz)), -1, 1);
+      return { active: true, type: tm.type, pan, dist, pitch: tm.pitch };
+    });
+  }
+
+  // =========================================================================
+  // DUAL-CHAMBER A/B MORPH CROSSFADER
+  // =========================================================================
+  captureMorphDeck(which, snapshot) {
+    if (!snapshot || !snapshot.tape) return null;
+    const copy = {
+      tape: new Uint8Array(snapshot.tape),
+      seed16: snapshot.seed16 ?? 0xdead,
+      archetype: snapshot.archetype ?? 0,
+      breakCycleIdx: snapshot.breakCycleIdx ?? -1,
+      soundCfg: { ...(snapshot.soundCfg || {}) },
+      weaponMod: { ...(snapshot.weaponMod || {}) },
+      label: snapshot.label || `DECK ${which}`,
+    };
+    if (which === 'A') this.morph.deckA = copy;
+    else this.morph.deckB = copy;
+    this.morph.active = !!(this.morph.deckA && this.morph.deckB);
+    return copy;
+  }
+
+  setMorphMix(val) {
+    this.morph.mix = clamp(Number(val) || 0, 0, 1);
+    if (!this.morph.deckA || !this.morph.deckB) return null;
+    this.morph.active = true;
+    return {
+      tape: morphTapes(this.morph.deckA.tape, this.morph.deckB.tape, this.morph.mix),
+      mix: this.morph.mix,
+      deckA: this.morph.deckA,
+      deckB: this.morph.deckB,
+    };
+  }
+
+  // =========================================================================
+  // STUDIO SET PERSISTENCE (LOCALSTORAGE / JSON) & SHAREABLE PATCH URLS
+  // =========================================================================
+  serializeSet() {
+    const encodeSlot = (sc) => sc ? {
+      ...sc,
+      tapeHex: tapeToHex(sc.tape),
+      tape: undefined,
+    } : null;
+    return {
+      v: 2,
+      bpmLock: this.bpmLock,
+      mixer: this.mixer,
+      stepOverrides: this.stepOverrides,
+      scenes: this.scenes.map(encodeSlot),
+      totems: this.totems,
+      morphA: encodeSlot(this.morph.deckA),
+      morphB: encodeSlot(this.morph.deckB),
+      morphMix: this.morph.mix,
+    };
+  }
+
+  deserializeSet(data) {
+    if (!data || typeof data !== 'object') return false;
+    const decodeSlot = (sc) => {
+      if (!sc || !sc.tapeHex) return null;
+      const tape = hexToTape(sc.tapeHex);
+      if (!tape) return null;
+      return { ...sc, tape };
+    };
+    if (data.bpmLock === null || typeof data.bpmLock === 'number') {
+      this.setBpmLock(data.bpmLock);
+    }
+    if (data.mixer) {
+      for (const k of Object.keys(this.mixer)) {
+        if (data.mixer[k]) Object.assign(this.mixer[k], data.mixer[k]);
+      }
+    }
+    if (data.stepOverrides) {
+      for (const lane of PATTERN_LANES) {
+        if (Array.isArray(data.stepOverrides[lane.id]) && data.stepOverrides[lane.id].length === STEP_COUNT) {
+          this.stepOverrides[lane.id] = [...data.stepOverrides[lane.id]];
+        }
+      }
+    }
+    if (Array.isArray(data.scenes)) {
+      for (let i = 0; i < SCENE_SLOTS; i++) {
+        this.scenes[i] = decodeSlot(data.scenes[i]);
+      }
+    }
+    if (Array.isArray(data.totems)) {
+      this.totems = data.totems.slice(0, MAX_TOTEMS).map((t) => ({
+        x: Number(t.x) || 0,
+        y: Number(t.y) || 0,
+        z: Number(t.z) || 0,
+        type: (t.type | 0) & 3,
+        pitch: clamp(Number(t.pitch ?? 0.5), 0, 1),
+      }));
+    }
+    this.morph.deckA = decodeSlot(data.morphA);
+    this.morph.deckB = decodeSlot(data.morphB);
+    this.morph.mix = clamp(Number(data.morphMix) || 0, 0, 1);
+    this.morph.active = !!(this.morph.deckA && this.morph.deckB);
+    this.packUniforms();
+    return true;
+  }
+
+  saveToStorage() {
+    try {
+      if (typeof localStorage === 'undefined') return false;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.serializeSet()));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  loadFromStorage() {
+    try {
+      if (typeof localStorage === 'undefined') return false;
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return false;
+      return this.deserializeSet(JSON.parse(raw));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  encodePatchHash({ tape, seed16 = 0xdead, archetype = 0, breakCycleIdx = -1, kitIndex = null, kickRecipe = null }) {
+    const payload = {
+      v: 2,
+      t: tapeToHex(tape),
+      s: seed16 & 0xffff,
+      a: archetype | 0,
+      b: this.bpmLock,
+      k: breakCycleIdx,
+      ki: kitIndex,
+      kr: kickRecipe,
+    };
+    const json = JSON.stringify(payload);
+    const b64 = typeof btoa === 'function'
+      ? btoa(json)
+      : Buffer.from(json, 'utf8').toString('base64');
+    return '#p=' + b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  decodePatchHash(hashStr) {
+    try {
+      const m = String(hashStr || '').match(/[#&]?p=([A-Za-z0-9_-]+)/);
+      if (!m) return null;
+      let b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      const json = typeof atob === 'function'
+        ? atob(b64)
+        : Buffer.from(b64, 'base64').toString('utf8');
+      const obj = JSON.parse(json);
+      if (!obj || !obj.t) return null;
+      const tape = hexToTape(obj.t);
+      if (!tape) return null;
+      return {
+        tape,
+        seed16: (Number(obj.s) || 0xdead) & 0xffff,
+        archetype: typeof obj.a === 'number' ? (obj.a | 0) : 0,
+        bpmLock: typeof obj.b === 'number' ? obj.b : null,
+        breakCycleIdx: typeof obj.k === 'number' ? obj.k : -1,
+        kitIndex: typeof obj.ki === 'number' ? obj.ki : null,
+        kickRecipe: typeof obj.kr === 'number' ? obj.kr : null,
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
   // =========================================================================
@@ -535,6 +839,19 @@ export class DawEngine {
         this.pathNodesArr[o + 2] = s.pos[2];
         this.pathNodesArr[o + 3] = 1.0;
       }
+    }
+
+    this.totemPosTypeArr.fill(0);
+    this.totemMetaArr.fill(0);
+    for (let i = 0; i < MAX_TOTEMS && i < this.totems.length; i++) {
+      const tm = this.totems[i];
+      const o = i * 4;
+      this.totemPosTypeArr[o] = tm.x;
+      this.totemPosTypeArr[o + 1] = tm.y;
+      this.totemPosTypeArr[o + 2] = tm.z;
+      this.totemPosTypeArr[o + 3] = tm.type + 1; // 1..4 = active
+      this.totemMetaArr[o] = tm.pitch;
+      this.totemMetaArr[o + 1] = this.getBeatPhase();
     }
   }
 }

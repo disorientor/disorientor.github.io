@@ -763,11 +763,19 @@ export function evaluateNormal(tape, x, y, z, sectorOrigin = null, neighbor = nu
 
 /**
  * Step First-Person player movement across the INFINITE seamless dual-sector world
- * with CPU SDF wall-sliding, floor gravity, jump, and underfoot material detection!
+ * with CPU SDF wall-sliding, floor gravity, double-jump, wall-bounce, dash impulse,
+ * ground-slam, and underfoot material detection!
  */
-export function stepFpsPlayer(tape, cam, { fwd = 0, strafe = 0, jump = false, sprint = false, fly = 0 }, dt = 1 / 60, sectorOrigin = null, neighbor = null) {
+export function stepFpsPlayer(
+  tape,
+  cam,
+  { fwd = 0, strafe = 0, jump = false, jumpPressed = false, sprint = false, fly = 0, slam = false } = {},
+  dt = 1 / 60,
+  sectorOrigin = null,
+  neighbor = null
+) {
   const stepDt = clamp(dt, 0.004, 0.05);
-  const speed = (sprint ? 6.2 : 3.6) * stepDt;
+  const speed = (sprint ? 6.4 : 3.8) * stepDt;
   const sy = Math.sin(cam.yaw);
   const cy = Math.cos(cam.yaw);
 
@@ -776,25 +784,75 @@ export function stepFpsPlayer(tape, cam, { fwd = 0, strafe = 0, jump = false, sp
   const ml = Math.hypot(mx, mz);
   if (ml > 1) { mx /= ml; mz /= ml; }
 
-  cam.pos[0] += mx * speed;
-  cam.pos[2] += mz * speed;
+  // Apply decaying kinetic dash / wall-bounce impulse velocity
+  if (!Array.isArray(cam.dashVel)) cam.dashVel = [0, 0, 0];
+  cam.pos[0] += mx * speed + cam.dashVel[0] * stepDt;
+  cam.pos[2] += mz * speed + cam.dashVel[2] * stepDt;
+  const dashDamp = Math.exp(-stepDt * 8.5);
+  cam.dashVel[0] *= dashDamp;
+  cam.dashVel[1] *= dashDamp;
+  cam.dashVel[2] *= dashDamp;
 
   const evalSample = (px, py, pz) => neighbor
     ? evaluateWorldSDF(tape, sectorOrigin || [0, 0, 0], neighbor.tape, neighbor.origin, px, py, pz)
     : evaluateSDF(tape, px, py, pz, sectorOrigin);
 
   if (typeof cam.velY !== 'number') cam.velY = 0;
+  if (typeof cam.airJumps !== 'number') cam.airJumps = 1;
+  if (typeof cam.slamming !== 'boolean') cam.slamming = false;
   const eyeRadius = 0.44;
   const footRes = evalSample(cam.pos[0], cam.pos[1] - 0.56, cam.pos[2]);
   const grounded = footRes.d < 0.44;
 
+  let jumped = false;
+  let doubleJumped = false;
+  let wallBounced = false;
+  let slammed = false;
+
+  if (grounded) {
+    cam.airJumps = 1;
+    if (cam.slamming) {
+      cam.slamming = false;
+      slammed = true;
+    }
+  }
+
   if (fly !== 0) {
-    cam.velY = fly * 3.0;
+    cam.slamming = false;
+    cam.velY = fly * 3.2;
   } else {
+    if (slam && !grounded && !cam.slamming) {
+      cam.slamming = true;
+      cam.velY = -14.5;
+    }
+
     if (jump && grounded) {
-      cam.velY = 4.4;
+      cam.velY = 4.6;
+      cam.slamming = false;
+      jumped = true;
+    } else if (jumpPressed && !grounded) {
+      // Check for nearby SDF wall for kinetic wall-bounce!
+      const bodyRes = evalSample(cam.pos[0], cam.pos[1] - 0.1, cam.pos[2]);
+      if (bodyRes.d < 0.92 && bodyRes.mat !== OP.FLOOR) {
+        const [wnx, wny, wnz] = evaluateNormal(tape, cam.pos[0], cam.pos[1] - 0.1, cam.pos[2], sectorOrigin, neighbor);
+        if (Math.abs(wny) < 0.62) {
+          cam.dashVel[0] = wnx * 8.2;
+          cam.dashVel[2] = wnz * 8.2;
+          cam.velY = 5.2;
+          cam.slamming = false;
+          wallBounced = true;
+        }
+      }
+      if (!wallBounced && cam.airJumps > 0) {
+        cam.airJumps--;
+        cam.velY = 4.7;
+        cam.slamming = false;
+        doubleJumped = true;
+      }
     } else if (!grounded) {
-      cam.velY = Math.max(-7.5, cam.velY - 10.5 * stepDt);
+      const grav = cam.slamming ? 26.0 : 10.5;
+      const minVy = cam.slamming ? -18.0 : -7.8;
+      cam.velY = Math.max(minVy, cam.velY - grav * stepDt);
     } else if (cam.velY < 0) {
       cam.velY = 0;
     }
@@ -805,7 +863,7 @@ export function stepFpsPlayer(tape, cam, { fwd = 0, strafe = 0, jump = false, sp
     cam.pos[1] = -3.5;
     cam.velY = 0;
   }
-  cam.pos[1] = clamp(cam.pos[1], -3.5, 11.0);
+  cam.pos[1] = clamp(cam.pos[1], -3.5, 13.5);
 
   let collided = false;
   for (let iter = 0; iter < 3; iter++) {
@@ -816,13 +874,27 @@ export function stepFpsPlayer(tape, cam, { fwd = 0, strafe = 0, jump = false, sp
       cam.pos[0] += nx * push;
       cam.pos[1] += ny * push;
       cam.pos[2] += nz * push;
-      if (ny > 0.45 && cam.velY < 0) cam.velY = 0;
+      if (ny > 0.45 && cam.velY < 0) {
+        if (cam.slamming) {
+          cam.slamming = false;
+          slammed = true;
+        }
+        cam.velY = 0;
+      }
       collided = true;
     } else {
       break;
     }
   }
-  return { collided, grounded, footMat: footRes.mat || OP.FLOOR };
+  return {
+    collided,
+    grounded,
+    footMat: footRes.mat || OP.FLOOR,
+    jumped,
+    doubleJumped,
+    wallBounced,
+    slammed,
+  };
 }
 
 /**
@@ -1507,8 +1579,14 @@ export function coupleTapeToHaecceityFrame(scene, tape, cam, chamber, soundCfg =
   const px = cam.mode === 'fps' && Array.isArray(cam.pos) ? cam.pos[0] : Math.sin(cam.yaw) * 3.4;
   const pz = cam.mode === 'fps' && Array.isArray(cam.pos) ? cam.pos[2] : Math.cos(cam.yaw) * 3.4;
 
-  const walkX = 0.5 + 0.46 * Math.sin(px * 0.44 + (cam.yaw || 0) * 0.45);
-  const walkY = 0.5 + 0.46 * Math.cos(pz * 0.40 - (cam.pitch || 0) * 0.60);
+  let walkX = 0.5 + 0.46 * Math.sin(px * 0.44 + (cam.yaw || 0) * 0.45);
+  let walkY = 0.5 + 0.46 * Math.cos(pz * 0.40 - (cam.pitch || 0) * 0.60);
+  if (Array.isArray(worldCtx?.pathOrbPos)) {
+    const orbX = 0.5 + 0.46 * Math.sin(worldCtx.pathOrbPos[0] * 0.52);
+    const orbY = 0.5 + 0.46 * Math.cos(worldCtx.pathOrbPos[2] * 0.52);
+    walkX = walkX * 0.62 + orbX * 0.38;
+    walkY = walkY * 0.62 + orbY * 0.38;
+  }
   const wMod = worldCtx?.weaponMod || {};
 
   // Every weapon/object mutation sweeps Haecceity's real XY plane boldly across quadrants!
@@ -1720,4 +1798,105 @@ export function disassembleInstruction(tape, instIdx) {
     return `SMOOTH ${mode} k${a}`;
   }
   return meta.name;
+}
+
+/**
+ * Smoothly morph two 128-byte SDF-VM chamber tapes (`t` in [0..1]) for the A/B Morph Crossfader.
+ * Interpolates parameter bytes cleanly while protecting floor anchors and structural joins.
+ */
+export function morphTapes(tapeA, tapeB, tIn) {
+  const t = clamp(Number(tIn) || 0, 0, 1);
+  const out = new Uint8Array(TAPE_BYTES);
+  if (!tapeA || !tapeB) return tapeA ? new Uint8Array(tapeA) : out;
+  for (let i = 0; i < INST_COUNT; i++) {
+    const off = i * 4;
+    const opA = tapeA[off] & 0x0f;
+    const opB = tapeB[off] & 0x0f;
+    if (i <= 1) {
+      out[off] = tapeA[off];
+      out[off + 1] = Math.round(tapeA[off + 1] + (tapeB[off + 1] - tapeA[off + 1]) * t);
+      out[off + 2] = Math.round(tapeA[off + 2] + (tapeB[off + 2] - tapeA[off + 2]) * t);
+      out[off + 3] = Math.round(tapeA[off + 3] + (tapeB[off + 3] - tapeA[off + 3]) * t);
+      continue;
+    }
+    let op = t < 0.5 ? opA : opB;
+    if (i <= 6 && op === OP.SUB && (opA === OP.UNION || opB === OP.UNION)) op = OP.UNION;
+    out[off] = op;
+    // If one side is NOP and the other is active, ease parameters from/to neutral midpoint
+    if (opA === OP.NOP && opB !== OP.NOP) {
+      const k = clamp((t - 0.35) / 0.65, 0, 1);
+      out[off] = k > 0.05 ? opB : OP.NOP;
+      out[off + 1] = Math.round(tapeB[off + 1] * k);
+      out[off + 2] = Math.round(tapeB[off + 2] * k);
+      out[off + 3] = Math.round(tapeB[off + 3] * k);
+    } else if (opB === OP.NOP && opA !== OP.NOP) {
+      const k = clamp((0.65 - t) / 0.65, 0, 1);
+      out[off] = k > 0.05 ? opA : OP.NOP;
+      out[off + 1] = Math.round(tapeA[off + 1] * k);
+      out[off + 2] = Math.round(tapeA[off + 2] * k);
+      out[off + 3] = Math.round(tapeA[off + 3] * k);
+    } else {
+      out[off + 1] = Math.round(tapeA[off + 1] + (tapeB[off + 1] - tapeA[off + 1]) * t);
+      out[off + 2] = Math.round(tapeA[off + 2] + (tapeB[off + 2] - tapeA[off + 2]) * t);
+      out[off + 3] = Math.round(tapeA[off + 3] + (tapeB[off + 3] - tapeA[off + 3]) * t);
+    }
+  }
+  return out;
+}
+
+/**
+ * Serialize a 128-byte SDF-VM tape into a compact 256-char uppercase hex string.
+ */
+export function tapeToHex(tape) {
+  let s = '';
+  for (let i = 0; i < TAPE_BYTES; i++) {
+    s += hex2(tape[i] || 0);
+  }
+  return s;
+}
+
+/**
+ * Parse a hex string (up to 256 hex chars) into a safe 128-byte SDF-VM tape.
+ */
+export function hexToTape(hexStr) {
+  const clean = String(hexStr || '').replace(/[^0-9a-fA-F]/g, '');
+  if (clean.length < 16) return null;
+  const tape = new Uint8Array(TAPE_BYTES);
+  const byteLen = Math.min(TAPE_BYTES, Math.floor(clean.length / 2));
+  for (let i = 0; i < byteLen; i++) {
+    tape[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) & 0xff;
+  }
+  // Ensure opcode nibbles stay within 0..15 and keep floor slot safe
+  for (let i = 0; i < INST_COUNT; i++) {
+    tape[i * 4] &= 0x0f;
+  }
+  if (tape[4] !== OP.FLOOR) {
+    tape[0] = OP.TRANS; tape[1] = 128; tape[2] = 128; tape[3] = 128;
+    tape[4] = OP.FLOOR; tape[5] = 78; tape[6] = 0; tape[7] = 0;
+  }
+  return tape;
+}
+
+/**
+ * Morph the arena's 128-byte SDF geometry dynamically during multi-phase Convergence Boss fights
+ * whenever a stem-limb is shattered (shifts warps/folds/sculptures while keeping floor intact!).
+ */
+export function mutateTapeBossPhase(tape, phaseIdx = 0) {
+  if (!tape || tape.length < TAPE_BYTES) return;
+  const p = (phaseIdx | 0) & 3;
+  const domPool = [OP.TWIST, OP.FOLD, OP.ROT, OP.REPEAT];
+  const primPool = [OP.OCTA, OP.TORUS, OP.GYROID, OP.CYL];
+  for (let i = 8; i < 20; i++) {
+    const off = i * 4;
+    const op = tape[off] & 0x0f;
+    if (op === OP.NOP || op === OP.FLOOR || isPrimaryFloorJoin(tape, i)) continue;
+    if (op >= OP.ROT && op <= OP.REPEAT) {
+      tape[off] = domPool[(i + p) % domPool.length];
+      tape[off + 1] = tape[off] === OP.FOLD ? (1 + (p % 2)) : clamp(128 + ((p & 1) ? 46 : -44), 32, 224);
+      tape[off + 2] = clamp(80 + p * 28, 32, 210);
+    } else if (op >= OP.SPHERE && op <= OP.GYROID && ((i + p) % 3 === 0)) {
+      tape[off] = primPool[(i + p) % primPool.length];
+      tape[off + 1] = clamp(tape[off + 1] + ((p & 1) ? 26 : -22), 38, 210);
+    }
+  }
 }

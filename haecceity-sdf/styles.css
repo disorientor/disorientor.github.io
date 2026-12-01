@@ -356,3 +356,125 @@ body {
 .daw-scene-btn.is-filled {
   border-color: rgba(58, 216, 232, 0.55);
 }
+
+/* Studio v2 Tabs, Performance FX, VM // HEX Live-Coder & A/B Morph Console */
+.daw-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.daw-tabs-bar {
+  border-bottom: 1px solid rgba(58, 216, 232, 0.22);
+  padding-bottom: 8px;
+}
+
+.daw-status-lbl {
+  margin-left: auto;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: rgba(228, 238, 235, 0.58);
+  padding: 0 6px;
+}
+
+.daw-status-lbl.is-flash {
+  color: #ece535;
+}
+
+.daw-filter-slider {
+  width: 130px;
+}
+
+.daw-hex-input {
+  flex: 1;
+  min-width: 160px;
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  color: #e4eeeb;
+  background: rgba(8, 12, 16, 0.9);
+  border: 1px solid rgba(228, 238, 235, 0.24);
+  padding: 4px 7px;
+}
+
+.daw-vm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px 10px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+@media (max-width: 780px) {
+  .daw-vm-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.daw-vm-row {
+  display: grid;
+  grid-template-columns: 24px 58px 42px 42px 42px 1fr;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 5px;
+  border: 1px solid rgba(228, 238, 235, 0.10);
+  background: rgba(12, 18, 24, 0.62);
+}
+
+.daw-vm-row.is-nop-inst {
+  opacity: 0.48;
+}
+
+.daw-vm-row.is-ray-inst {
+  border-left: 3px solid #52fad6;
+}
+
+.daw-vm-row.is-hover-inst {
+  border-color: #3ad8e8;
+  background: rgba(58, 216, 232, 0.14);
+}
+
+.daw-vm-row.is-write-inst {
+  border-color: #ece535;
+}
+
+.daw-vm-addr {
+  font-size: 9px;
+  color: rgba(228, 238, 235, 0.55);
+}
+
+.daw-vm-op {
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.daw-vm-byte {
+  width: 100%;
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  color: #e4eeeb;
+  background: rgba(6, 10, 14, 0.85);
+  border: 1px solid rgba(228, 238, 235, 0.18);
+  padding: 2px 3px;
+  text-align: center;
+}
+
+.daw-vm-dis {
+  font-size: 9px;
+  color: rgba(150, 247, 190, 0.85);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.daw-morph-row {
+  display: grid;
+  grid-template-columns: 112px 1fr 112px;
+  gap: 10px;
+  align-items: center;
+}
+
+.daw-morph-slider {
+  height: 18px;
+}

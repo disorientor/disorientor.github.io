@@ -32,6 +32,8 @@ export const ENEMY_TYPE = {
   WARDEN: 3,
   BOSS_CORE: 4,
   BOSS_LIMB: 5,
+  SIREN: 6,
+  WRAITH: 7,
 };
 
 function clamp(v, lo, hi) {
@@ -92,7 +94,7 @@ export class WorldEntityManager {
     this.activePads = [];
     this.beacon = null;
 
-    // Active expanding jumpable shockwave ring (from Sub-Warden or Boss)
+    // Active expanding jumpable shockwave ring (from Sub-Warden, Boss, or Player Ground-Slam!)
     this.shockwave = {
       active: false,
       x: 0,
@@ -102,7 +104,17 @@ export class WorldEntityManager {
       speed: 5.4,
       intensity: 0,
       hitPlayer: false,
+      isPlayer: false,
     };
+
+    // Dimensional Portal Rift spawned when a Convergence Boss is defeated
+    this.sectorPortals = new Map();
+    this.activePortal = null;
+    this.portalCooldown = 0;
+
+    // Rhythm-synced Combo Escalation (0..12)
+    this.combo = 0;
+    this.comboTimer = 0;
 
     // Live combat audio state fed into `applyHaecceityBreakToFrame`
     this.combatState = {
@@ -110,8 +122,11 @@ export class WorldEntityManager {
       leechThreat: 0,
       wormThreat: 0,
       wardenCharge: 0,
+      sirenThreat: 0,
+      wraithThreat: 0,
       overclock: 0,
       hitFlash: 0,
+      combo: 0,
       bossLimbs: null,
       isBossSector: false,
     };
@@ -122,6 +137,7 @@ export class WorldEntityManager {
     this.padPos = new Float32Array(MAX_PADS * 4);
     this.shockwaveVec = new Float32Array(4);
     this.beaconVec = new Float32Array(4);
+    this.portalVec = new Float32Array(4); // (x, y, z, radius/active)
 
     this.padCooldown = 0;
     this.knockbackVel = [0, 0, 0];
@@ -131,11 +147,16 @@ export class WorldEntityManager {
   resetAll() {
     this.sectorEntities.clear();
     this.sectorPads.clear();
+    this.sectorPortals.clear();
     this.defeatedBosses.clear();
+    this.activePortal = null;
     this.shockwave.active = false;
     this.shockwave.intensity = 0;
+    this.combo = 0;
+    this.comboTimer = 0;
     this.combatState.overclock = 0;
     this.combatState.hitFlash = 0;
+    this.combatState.combo = 0;
   }
 
   enterSector(sx, sz, worldSeed, floorH = -1.65) {
@@ -219,9 +240,11 @@ export class WorldEntityManager {
             type = i === 0 ? ENEMY_TYPE.LEECH : ENEMY_TYPE.WARDEN;
           } else {
             const r = hash01(seed, 41 + i * 17);
-            if (r < 0.44) type = ENEMY_TYPE.LEECH;
-            else if (r < 0.74) type = ENEMY_TYPE.WORM;
-            else type = ENEMY_TYPE.WARDEN;
+            if (r < 0.28) type = ENEMY_TYPE.LEECH;
+            else if (r < 0.48) type = ENEMY_TYPE.WORM;
+            else if (r < 0.68) type = ENEMY_TYPE.WARDEN;
+            else if (r < 0.85) type = ENEMY_TYPE.SIREN;
+            else type = ENEMY_TYPE.WRAITH;
           }
 
           const ang = hash01(seed, 71 + i * 23) * Math.PI * 2;
@@ -230,9 +253,19 @@ export class WorldEntityManager {
             ? floorH + 0.55
             : type === ENEMY_TYPE.WARDEN
               ? floorH + 1.65
-              : floorH + 1.45 + hash01(seed, 101 + i) * 0.9;
-          const baseRadius = type === ENEMY_TYPE.WARDEN ? 0.74 : (type === ENEMY_TYPE.WORM ? 0.62 : 0.46);
-          const maxHp = type === ENEMY_TYPE.WARDEN ? 4.8 : (type === ENEMY_TYPE.WORM ? 3.2 : 2.0);
+              : type === ENEMY_TYPE.SIREN
+                ? floorH + 2.35
+                : floorH + 1.45 + hash01(seed, 101 + i) * 0.9;
+          const baseRadius = type === ENEMY_TYPE.WARDEN ? 0.74
+            : type === ENEMY_TYPE.WORM ? 0.62
+              : type === ENEMY_TYPE.SIREN ? 0.58
+                : type === ENEMY_TYPE.WRAITH ? 0.52
+                  : 0.46;
+          const maxHp = type === ENEMY_TYPE.WARDEN ? 4.8
+            : type === ENEMY_TYPE.SIREN ? 3.4
+              : type === ENEMY_TYPE.WORM ? 3.2
+                : type === ENEMY_TYPE.WRAITH ? 2.8
+                  : 2.0;
 
           ents.push({
             id: `${key}:e:${i}`,
@@ -263,6 +296,7 @@ export class WorldEntityManager {
     }
 
     this.activeEntities = this.sectorEntities.get(key);
+    this.activePortal = this.sectorPortals.get(key) || null;
     this.beacon = findNearestBeaconSector(sx, sz, this.defeatedBosses);
     this.shockwave.active = false;
     this.shockwave.intensity = 0;
@@ -314,9 +348,9 @@ export class WorldEntityManager {
   }
 
   /**
-   * Apply a weapon shot to a targeted enemy with weapon-specific mechanics!
+   * Apply a weapon shot to a targeted enemy with weapon-specific mechanics & On-Beat Crit Combos!
    */
-  hitEnemy(entity, toolId, { alt = false, dt = 0 } = {}) {
+  hitEnemy(entity, toolId, { alt = false, dt = 0, onBeat = false } = {}) {
     if (!entity || !entity.alive) return { killed: false, dmg: 0 };
 
     // Boss core takes reduced damage while stem limbs are still intact
@@ -324,6 +358,13 @@ export class WorldEntityManager {
     if (entity.type === ENEMY_TYPE.BOSS_CORE) {
       const limbsAlive = this.activeEntities.filter((e) => e.type === ENEMY_TYPE.BOSS_LIMB && e.alive).length;
       if (limbsAlive > 0) dmgMult = 0.28;
+    }
+
+    const onBeatCrit = !!onBeat && dt === 0;
+    if (onBeatCrit) {
+      dmgMult *= 1.55;
+      this.combo = Math.min(12, this.combo + 1);
+      this.comboTimer = 5.5;
     }
 
     let dmg = 1.0;
@@ -358,7 +399,6 @@ export class WorldEntityManager {
       entity.stun = Math.max(entity.stun, 0.55);
       eventKind = 'xor';
     } else if (toolId === 'nop') {
-      // Sustained beam drains fast, or executes weakened targets!
       dmg = dt > 0 ? dt * 3.1 : (entity.hp <= 1.6 ? entity.hp + 0.1 : 1.15);
       eventKind = 'banish';
     }
@@ -367,12 +407,33 @@ export class WorldEntityManager {
     entity.flash = 1.0;
     this.combatState.hitFlash = Math.max(this.combatState.hitFlash, 0.85);
 
+    // Mirror-Wraith blinks to a flanking angle on hit unless stunned with 4:WRP!
+    if (entity.type === ENEMY_TYPE.WRAITH && entity.hp > 0 && entity.stun <= 0.1 && dt === 0) {
+      const blinkAng = entity.phase + 2.1;
+      entity.x = clamp(this.activeOrigin[0] + Math.cos(blinkAng) * 3.8, this.activeOrigin[0] - 5.2, this.activeOrigin[0] + 5.2);
+      entity.z = clamp(this.activeOrigin[2] + Math.sin(blinkAng) * 3.8, this.activeOrigin[2] - 5.2, this.activeOrigin[2] + 5.2);
+      entity.phase += 1.9;
+    }
+
     if (entity.hp <= 0) {
       entity.alive = false;
       entity.hp = 0;
       this.combatState.overclock = 1.0;
+      this.combo = Math.min(12, this.combo + 2);
+      this.comboTimer = 6.5;
+      this.screenShake = Math.max(this.screenShake, 0.52);
 
-      // If Boss Core dies, banish any remaining limbs and mark sector cleared!
+      let limbKilled = false;
+      let limbIdx = -1;
+      if (entity.type === ENEMY_TYPE.BOSS_LIMB) {
+        limbKilled = true;
+        limbIdx = entity.stemIdx;
+        this.screenShake = Math.max(this.screenShake, 0.85);
+        this.fireShockwave(this.activeOrigin[0], this.activeOrigin[2], 10.5, 5.6, false);
+      }
+
+      // If Boss Core dies, banish any remaining limbs, mark cleared, and open a Dimensional Portal Rift!
+      let portalOpened = false;
       if (entity.type === ENEMY_TYPE.BOSS_CORE) {
         for (const e of this.activeEntities) {
           if (e.type === ENEMY_TYPE.BOSS_LIMB) e.alive = false;
@@ -380,21 +441,90 @@ export class WorldEntityManager {
         this.defeatedBosses.add(this.activeSectorKey);
         const [sx, sz] = this.activeSectorKey.split(',').map(Number);
         this.beacon = findNearestBeaconSector(sx, sz, this.defeatedBosses);
+        const portal = {
+          x: this.activeOrigin[0],
+          y: entity.y - 0.9,
+          z: this.activeOrigin[2],
+          radius: 1.15,
+          targetSx: sx + (sx >= 0 ? 4 : -4),
+          targetSz: sz + (sz >= 0 ? 4 : -4),
+        };
+        this.sectorPortals.set(this.activeSectorKey, portal);
+        this.activePortal = portal;
+        this.portalCooldown = 1.6;
+        portalOpened = true;
+        this.screenShake = 1.0;
+        this.packUniforms();
       }
-      return { killed: true, bossKilled: entity.type === ENEMY_TYPE.BOSS_CORE, eventKind, entity };
+      return {
+        killed: true,
+        bossKilled: entity.type === ENEMY_TYPE.BOSS_CORE,
+        limbKilled,
+        limbIdx,
+        portalOpened,
+        onBeatCrit,
+        combo: this.combo,
+        eventKind,
+        entity,
+      };
     }
 
-    return { killed: false, bossKilled: false, eventKind, entity };
+    return { killed: false, bossKilled: false, limbKilled: false, limbIdx: -1, portalOpened: false, onBeatCrit, combo: this.combo, eventKind, entity };
+  }
+
+  /**
+   * Player Ground-Slam: fires a friendly seismic shockwave that damages & stuns nearby enemies!
+   */
+  triggerPlayerSlam(x, z, floorH = -1.5625) {
+    this.fireShockwave(x, z, 7.6, 8.8, true);
+    this.screenShake = Math.max(this.screenShake, 0.78);
+    let hits = 0;
+    let kills = 0;
+    for (let i = 0; i < this.activeEntities.length; i++) {
+      const e = this.activeEntities[i];
+      if (!e.alive) continue;
+      const dist = Math.hypot(e.x - x, e.z - z);
+      if (dist <= 6.2) {
+        hits++;
+        e.stun = Math.max(e.stun, 1.9);
+        const res = this.hitEnemy(e, 'carve', { onBeat: true });
+        if (res.killed) kills++;
+      }
+    }
+    this.packUniforms();
+    return { hits, kills, pos: [x, floorH + 0.15, z] };
+  }
+
+  spawnManualPortal(x, y, z, sx, sz) {
+    const portal = {
+      x,
+      y,
+      z,
+      radius: 1.05,
+      targetSx: sx + 3,
+      targetSz: sz - 3,
+    };
+    this.sectorPortals.set(this.activeSectorKey, portal);
+    this.activePortal = portal;
+    this.portalCooldown = 1.4;
+    this.packUniforms();
+    return portal;
   }
 
   /**
    * Advance all enemies, shockwaves, jump pads, and spatial audio cues each frame.
    */
-  update(dt, timeSec, cam, { kickEnv = 0, floorH = -1.65, tape = null, onWormErode = null, onJumpPad = null, onShockwaveFire = null, onPlayerHit = null } = {}) {
+  update(dt, timeSec, cam, { kickEnv = 0, floorH = -1.65, tape = null, onWormErode = null, onJumpPad = null, onShockwaveFire = null, onPlayerHit = null, onPortalWarp = null } = {}) {
     this.combatState.overclock = Math.max(0, this.combatState.overclock - dt * 0.40);
     this.combatState.hitFlash = Math.max(0, this.combatState.hitFlash - dt * 2.2);
     this.padCooldown = Math.max(0, this.padCooldown - dt);
+    this.portalCooldown = Math.max(0, this.portalCooldown - dt);
     this.screenShake = Math.max(0, this.screenShake - dt * 3.2);
+
+    if (this.comboTimer > 0) {
+      this.comboTimer = Math.max(0, this.comboTimer - dt);
+      if (this.comboTimer === 0 && this.combo > 0) this.combo = 0;
+    }
 
     // Apply decaying shockwave knockback to FPS player
     if (cam.mode === 'fps' && (Math.abs(this.knockbackVel[0]) > 0.02 || Math.abs(this.knockbackVel[2]) > 0.02)) {
@@ -415,9 +545,20 @@ export class WorldEntityManager {
         if (dx * dx + dz * dz < (p.radius * p.radius) && dy < 0.72) {
           cam.velY = p.boost + kickEnv * 1.4;
           this.padCooldown = 0.55;
+          this.screenShake = Math.max(this.screenShake, 0.25);
           if (onJumpPad) onJumpPad(p);
           break;
         }
+      }
+    }
+
+    // 1b. Check Dimensional Portal Rift warp trigger
+    if (cam.mode === 'fps' && this.activePortal && this.portalCooldown <= 0) {
+      const pr = this.activePortal;
+      const dPortal = Math.hypot(cam.pos[0] - pr.x, cam.pos[1] - pr.y, cam.pos[2] - pr.z);
+      if (dPortal < pr.radius * 1.05) {
+        this.portalCooldown = 2.0;
+        if (onPortalWarp) onPortalWarp(pr);
       }
     }
 
@@ -426,6 +567,8 @@ export class WorldEntityManager {
     let maxLeech = 0;
     let maxWorm = 0;
     let maxWarden = 0;
+    let maxSiren = 0;
+    let maxWraith = 0;
     let bossCore = null;
     const bossLimbs = [false, false, false, false];
     let hasBoss = false;
@@ -517,6 +660,25 @@ export class WorldEntityManager {
         e.x = cx + Math.cos(ang) * 2.45;
         e.z = cz + Math.sin(ang) * 2.45;
         e.y = floorH + 2.15 + Math.sin(timeSec * 2.4 + e.stemIdx * 1.5) * 0.45;
+      } else if (e.type === ENEMY_TYPE.SIREN) {
+        // Phase-Siren: high hovering dual-ring resonator that sweeps harmonic pitch & filter!
+        const r = 3.6;
+        e.x = this.activeOrigin[0] + Math.cos(e.phase * 0.55) * r;
+        e.z = this.activeOrigin[2] + Math.sin(e.phase * 0.55) * r;
+        e.y = floorH + 2.45 + Math.sin(e.phase * 1.8) * 0.38;
+        e.charge = stunned ? Math.max(0, e.charge - dt * 1.4) : (0.5 + 0.5 * Math.sin(timeSec * 2.6 + e.phase));
+        const threat = clamp(1.0 - distXZ / 9.5, 0.15, 1.0) * (1.0 - e.carveAmt * 0.5) * (stunned ? 0.1 : 1.0);
+        maxSiren = Math.max(maxSiren, threat);
+      } else if (e.type === ENEMY_TYPE.WRAITH) {
+        // Mirror-Wraith: fast jagged flanking prism that glides erratically
+        const orbitR = 3.2 + Math.cos(e.phase * 1.4) * 1.1;
+        const tx = clamp(cam.pos[0] + Math.sin(e.phase * 1.35) * orbitR, this.activeOrigin[0] - 5.2, this.activeOrigin[0] + 5.2);
+        const tz = clamp(cam.pos[2] + Math.cos(e.phase * 1.15) * orbitR, this.activeOrigin[2] - 5.2, this.activeOrigin[2] + 5.2);
+        e.x += (tx - e.x) * Math.min(1, dt * 2.4 * speedMul);
+        e.z += (tz - e.z) * Math.min(1, dt * 2.4 * speedMul);
+        e.y = floorH + 1.45 + Math.sin(e.phase * 3.0) * 0.55;
+        const threat = clamp(1.0 - distXZ / 7.5, 0, 1) * (stunned ? 0.15 : 1.0);
+        maxWraith = Math.max(maxWraith, threat);
       }
 
       // Compute 3D stereo pan relative to camera right vector for spatial audio cues
@@ -538,7 +700,7 @@ export class WorldEntityManager {
       const prog = this.shockwave.radius / this.shockwave.maxRadius;
       this.shockwave.intensity = clamp(1.0 - prog * prog, 0, 1);
 
-      if (cam.mode === 'fps' && !this.shockwave.hitPlayer) {
+      if (cam.mode === 'fps' && !this.shockwave.hitPlayer && !this.shockwave.isPlayer) {
         const pdx = cam.pos[0] - this.shockwave.x;
         const pdz = cam.pos[2] - this.shockwave.z;
         const pDist = Math.hypot(pdx, pdz) || 0.001;
@@ -564,6 +726,9 @@ export class WorldEntityManager {
     this.combatState.leechThreat = maxLeech;
     this.combatState.wormThreat = maxWorm;
     this.combatState.wardenCharge = maxWarden;
+    this.combatState.sirenThreat = maxSiren;
+    this.combatState.wraithThreat = maxWraith;
+    this.combatState.combo = this.combo;
     this.combatState.isBossSector = hasBoss;
     this.combatState.bossLimbs = hasBoss ? bossLimbs : null;
 
@@ -571,7 +736,7 @@ export class WorldEntityManager {
     return { spatialCues, combatState: this.combatState };
   }
 
-  fireShockwave(x, z, maxRadius = 9.5, speed = 5.4) {
+  fireShockwave(x, z, maxRadius = 9.5, speed = 5.4, isPlayer = false) {
     this.shockwave.active = true;
     this.shockwave.x = x;
     this.shockwave.z = z;
@@ -580,6 +745,7 @@ export class WorldEntityManager {
     this.shockwave.speed = speed;
     this.shockwave.intensity = 1.0;
     this.shockwave.hitPlayer = false;
+    this.shockwave.isPlayer = !!isPlayer;
   }
 
   packUniforms(timeSec = 0) {
@@ -616,7 +782,10 @@ export class WorldEntityManager {
     this.shockwaveVec[0] = this.shockwave.x;
     this.shockwaveVec[1] = this.shockwave.radius;
     this.shockwaveVec[2] = this.shockwave.z;
-    this.shockwaveVec[3] = this.shockwave.active ? this.shockwave.intensity : 0;
+    // Negative w signals a friendly cyan/gold player ground-slam wave; positive w = enemy crimson wave!
+    this.shockwaveVec[3] = this.shockwave.active
+      ? (this.shockwave.isPlayer ? -this.shockwave.intensity : this.shockwave.intensity)
+      : 0;
 
     if (this.beacon) {
       this.beaconVec[0] = this.beacon.worldX;
@@ -626,6 +795,15 @@ export class WorldEntityManager {
     } else {
       this.beaconVec[1] = 0.0;
       this.beaconVec[3] = 0.0;
+    }
+
+    if (this.activePortal) {
+      this.portalVec[0] = this.activePortal.x;
+      this.portalVec[1] = this.activePortal.y;
+      this.portalVec[2] = this.activePortal.z;
+      this.portalVec[3] = this.activePortal.radius;
+    } else {
+      this.portalVec[3] = 0.0;
     }
   }
 }

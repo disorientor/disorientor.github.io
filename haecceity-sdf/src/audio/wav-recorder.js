@@ -62,6 +62,10 @@ export class WavRecorder {
     this.sampleRate = 48000;
     this.leftChunks = [];
     this.rightChunks = [];
+    this.dryLeftChunks = [];
+    this.dryRightChunks = [];
+    this.wetLeftChunks = [];
+    this.wetRightChunks = [];
     this.totalFrames = 0;
   }
 
@@ -69,14 +73,26 @@ export class WavRecorder {
     this.sampleRate = sampleRate || 48000;
     this.leftChunks = [];
     this.rightChunks = [];
+    this.dryLeftChunks = [];
+    this.dryRightChunks = [];
+    this.wetLeftChunks = [];
+    this.wetRightChunks = [];
     this.totalFrames = 0;
     this.recording = true;
   }
 
-  pushChunk(l, r) {
+  pushChunk(l, r, { dryL = null, dryR = null, wetL = null, wetR = null } = {}) {
     if (!this.recording || !l || !l.length) return;
     this.leftChunks.push(l instanceof Float32Array ? l : new Float32Array(l));
     this.rightChunks.push(r instanceof Float32Array ? r : new Float32Array(r || l));
+    if (dryL && dryL.length) {
+      this.dryLeftChunks.push(dryL instanceof Float32Array ? dryL : new Float32Array(dryL));
+      this.dryRightChunks.push(dryR instanceof Float32Array ? dryR : new Float32Array(dryR || dryL));
+    }
+    if (wetL && wetL.length) {
+      this.wetLeftChunks.push(wetL instanceof Float32Array ? wetL : new Float32Array(wetL));
+      this.wetRightChunks.push(wetR instanceof Float32Array ? wetR : new Float32Array(wetR || wetL));
+    }
     this.totalFrames += l.length;
   }
 
@@ -88,10 +104,28 @@ export class WavRecorder {
     this.recording = false;
     if (this.totalFrames === 0) return null;
     const bytes = encodeWavStereo(this.leftChunks, this.rightChunks, this.sampleRate);
+    this.clearBuffers();
+    return bytes;
+  }
+
+  stopAndEncodeStems() {
+    this.recording = false;
+    if (this.totalFrames === 0) return null;
+    const master = encodeWavStereo(this.leftChunks, this.rightChunks, this.sampleRate);
+    const dry = this.dryLeftChunks.length ? encodeWavStereo(this.dryLeftChunks, this.dryRightChunks, this.sampleRate) : null;
+    const wet = this.wetLeftChunks.length ? encodeWavStereo(this.wetLeftChunks, this.wetRightChunks, this.sampleRate) : null;
+    this.clearBuffers();
+    return { master, dry, wet };
+  }
+
+  clearBuffers() {
     this.leftChunks = [];
     this.rightChunks = [];
+    this.dryLeftChunks = [];
+    this.dryRightChunks = [];
+    this.wetLeftChunks = [];
+    this.wetRightChunks = [];
     this.totalFrames = 0;
-    return bytes;
   }
 
   triggerDownload(bytes, prefix = 'haecceity-sdf') {

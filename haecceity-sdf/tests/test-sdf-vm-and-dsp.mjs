@@ -10,6 +10,7 @@ import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpi
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../src/audio/haecceity-breaks.js';
 import { WavRecorder } from '../src/audio/wav-recorder.js';
 import { DawEngine } from '../src/daw/daw-engine.js';
+import { MidiGamepadController } from '../src/daw/midi-gamepad.js';
 import { ENEMY_TYPE, WorldEntityManager, isConvergenceSector } from '../src/game/world-entities.js';
 import {
   CHAMBER_PRESETS,
@@ -27,12 +28,16 @@ import {
   evaluateWorldSDF,
   generateArchetypeChamber,
   generateSafeChamber,
+  hexToTape,
+  morphTapes,
+  mutateTapeBossPhase,
   pickSurfaceAtNdc,
   probeAcousticChamber,
   scrubInstructionParam,
   sectorHash16,
   stepCoreWarDrift,
   stepFpsPlayer,
+  tapeToHex,
   tapeToPhonemes,
 } from '../src/sdf/sdf-vm.js';
 
@@ -416,3 +421,103 @@ assert.equal(wavBytes.length, 44 + 256 * 4, 'Stereo 16-bit WAV byte length');
 assert.equal(String.fromCharCode(wavBytes[0], wavBytes[1], wavBytes[2], wavBytes[3]), 'RIFF');
 assert.equal(String.fromCharCode(wavBytes[8], wavBytes[9], wavBytes[10], wavBytes[11]), 'WAVE');
 console.log('   PASS: Studio DAW Engine, 3D Step Ring, Automation Path Looper, and Lossless WAV Recorder verified.');
+
+console.log('8. Testing v2 Upgrade (A/B Morph, Hex Live-Coder, Perf FX, 3D Totems, Stems, URL Patch, Combos, Portals, MIDI)...');
+// 8a. Hex serialization + A/B Chamber Morph + Boss Phase Arena Mutation
+const hexStr = tapeToHex(CHAMBER_PRESETS[0].tape);
+assert.equal(hexStr.length, 256, '128-byte tape must serialize to 256 hex chars');
+const parsedTape = hexToTape(hexStr);
+assert.deepEqual(Array.from(parsedTape), Array.from(CHAMBER_PRESETS[0].tape), 'Hex tape round-trip must be exact');
+const morphedMid = morphTapes(CHAMBER_PRESETS[0].tape, CHAMBER_PRESETS[1].tape, 0.5);
+assert.equal(morphedMid.length, TAPE_BYTES);
+assert.ok(Number.isFinite(evaluateSDF(morphedMid, 0, 0, 0).d), 'Morphed chamber must evaluate cleanly');
+const bossArenaTape = new Uint8Array(CHAMBER_PRESETS[0].tape);
+mutateTapeBossPhase(bossArenaTape, 2);
+assert.equal(bossArenaTape[4] & 0x0f, OP.FLOOR, 'Boss phase arena morph must preserve floor anchor');
+
+// 8b. Kinetic FPS Physics: Double-Jump & Ground-Slam
+const kinCam = { mode: 'fps', pos: [0, 1.5, 4.0], velY: 0.2, yaw: 0, pitch: 0 };
+const djRes = stepFpsPlayer(CHAMBER_PRESETS[0].tape, kinCam, { jump: true, jumpPressed: true }, 1 / 60);
+assert.equal(djRes.doubleJumped, true, 'Mid-air jumpPressed must trigger Double-Jump');
+assert.ok(kinCam.velY > 4.0, 'Double-jump must impart upward velocity');
+stepFpsPlayer(CHAMBER_PRESETS[0].tape, kinCam, { slam: true }, 1 / 60);
+assert.equal(kinCam.slamming, true, 'Mid-air slam must enter Ground-Slam state');
+
+// 8c. On-Beat Crit Combos + Ground-Slam Shockwave + Boss Limb & Portal Rift + Phase-Siren / Mirror-Wraith
+const wem2 = new WorldEntityManager();
+wem2.enterSector(0, 0, 0xdead, -1.5625);
+const critRes = wem2.hitEnemy(wem2.activeEntities[0], 'mutate', { onBeat: true });
+assert.equal(critRes.onBeatCrit, true, 'On-beat shot must register harmonic crit');
+assert.ok(wem2.combo >= 1, 'On-beat crit must build combo');
+const slamHit = wem2.triggerPlayerSlam(wem2.activeEntities[0].x, wem2.activeEntities[0].z, -1.5625);
+assert.ok(slamHit.hits >= 1, 'Ground-Slam must hit nearby enemies');
+assert.ok(wem2.shockwaveVec[3] < 0, 'Player Ground-Slam shockwave must encode negative intensity for cyan/gold shader');
+
+// Defeat Convergence Boss -> verify limb kill + Dimensional Portal Rift opening!
+wem2.enterSector(wem2.beacon.sx, wem2.beacon.sz, 0xdead, -1.5625);
+const limbRes = wem2.hitEnemy(wem2.activeEntities[1], 'xor', { onBeat: true });
+const limbKill = limbRes.killed ? limbRes : wem2.hitEnemy(wem2.activeEntities[1], 'xor', { onBeat: true });
+assert.equal(limbKill.limbKilled, true, 'Destroying Boss Stem-Limb must flag limbKilled for arena morph');
+for (let k = 2; k <= 4; k++) {
+  wem2.activeEntities[k].hp = 0.1;
+  wem2.hitEnemy(wem2.activeEntities[k], 'xor', { onBeat: true });
+}
+wem2.activeEntities[0].hp = 0.5;
+const bossKill = wem2.hitEnemy(wem2.activeEntities[0], 'xor', { onBeat: true });
+assert.equal(bossKill.bossKilled, true, 'Boss Core must die cleanly');
+assert.equal(bossKill.portalOpened, true, 'Boss defeat must open a Dimensional Portal Rift');
+assert.ok(wem2.portalVec[3] > 0.5, 'Portal uniform must become active');
+
+// 8d. Spatial 3D Sound Totems, A/B Morph Deck, Shareable Patch URL & Studio Set Serialization
+const daw2 = new DawEngine();
+daw2.placeTotem([1.5, -0.5, -2.0], 1);
+daw2.placeTotem([-1.5, -0.5, -2.0], 2);
+assert.equal(daw2.totems.length, 2, 'Should place 3D Sound Totems');
+assert.ok(daw2.totemPosTypeArr[3] === 2, 'Totem uniform should pack type+1');
+daw2.captureMorphDeck('A', { tape: CHAMBER_PRESETS[0].tape, seed16: 0xdead, archetype: 0 });
+daw2.captureMorphDeck('B', { tape: CHAMBER_PRESETS[2].tape, seed16: 0xbeef, archetype: 1 });
+const mRes = daw2.setMorphMix(0.5);
+assert.ok(mRes && mRes.tape.length === TAPE_BYTES, 'A/B Morph crossfader must blend captured decks');
+const patchHash = daw2.encodePatchHash({ tape: mRes.tape, seed16: 0x1234, archetype: 2, breakCycleIdx: 3, kitIndex: 10 });
+const decodedPatch = daw2.decodePatchHash(patchHash);
+assert.ok(decodedPatch && decodedPatch.seed16 === 0x1234 && decodedPatch.kitIndex === 10, 'Shareable Patch URL round-trip must succeed');
+const serialized = daw2.serializeSet();
+const dawRestored = new DawEngine();
+assert.equal(dawRestored.deserializeSet(serialized), true, 'Studio Set JSON round-trip must succeed');
+assert.equal(dawRestored.totems.length, 2, 'Restored Studio Set must preserve placed Sound Totems');
+
+// 8e. Performance FX (Tape Stop, Beat Repeat, DJ Filter, Chamber Freeze), Spatial Totems & Multi-Stem Capture in AudioWorklet
+cProc.handleMessage({ type: 'record', active: true });
+cProc.handleMessage({ type: 'totems', totems: [{ active: true, type: 1, pan: -0.4, dist: 2.2, pitch: 0.5 }, { active: true, type: 2, pan: 0.4, dist: 2.6, pitch: 0.7 }] });
+cProc.handleMessage({ type: 'perfFx', tapeStop: true, beatRepeatDiv: 0, djFilter: -0.5, freeze: true, bpm: 160 });
+for (let b = 0; b < 45; b++) {
+  if (b === 15) cProc.handleMessage({ type: 'perfFx', tapeStop: false, beatRepeatDiv: 16, djFilter: 0.4, freeze: false });
+  if (b === 30) cProc.handleMessage({ type: 'perfFx', tapeStop: false, beatRepeatDiv: 0, djFilter: 0.0, freeze: false });
+  assert.equal(hProc.process([], [[hOutL, hOutR]]), true);
+  assert.equal(cProc.process([[hOutL, hOutR]], [[cOutL, cOutR]]), true);
+  for (let i = 0; i < 128; i++) {
+    assert.ok(Number.isFinite(cOutL[i]) && Number.isFinite(cOutR[i]), `Non-finite v2 Perf FX sample at ${b}:${i}`);
+    assert.ok(Math.abs(cOutL[i]) <= 1.0001 && Math.abs(cOutR[i]) <= 1.0001, `v2 Perf FX limiter exceeded at ${b}:${i}`);
+  }
+}
+cProc.handleMessage({ type: 'record', active: false });
+const recChunks = chmb.messages.filter((m) => m.type === 'recChunk');
+assert.ok(recChunks.length >= 1 && recChunks[0].dryL && recChunks[0].wetL, 'Multi-stem recording must post master + dry + wet chunks');
+const stemRec = new WavRecorder();
+stemRec.start(48000);
+for (const ch of recChunks) stemRec.pushChunk(ch.l, ch.r, { dryL: ch.dryL, dryR: ch.dryR, wetL: ch.wetL, wetR: ch.wetR });
+const stemsOut = stemRec.stopAndEncodeStems();
+assert.ok(stemsOut.master && stemsOut.dry && stemsOut.wet, 'Multi-stem WAV encoder must output master, dry, and chamber WAVs');
+
+// 8f. WebMIDI Message Dispatch Check
+let midiFilterVal = 0;
+let midiSceneCalled = -1;
+const midi = new MidiGamepadController({
+  onPerfFx: (p) => { if (typeof p.djFilter === 'number') midiFilterVal = p.djFilter; },
+  onScenePad: (slot) => { midiSceneCalled = slot; },
+});
+midi.handleMidiMessage([0xb0, 74, 127]);
+midi.handleMidiMessage([0x90, 38, 100]);
+assert.ok(midiFilterVal > 0.95, 'MIDI CC 74 must map to DJ Filter');
+assert.equal(midiSceneCalled, 2, 'MIDI Note 38 must trigger Scene Bank 3');
+console.log('   PASS: All v2 systems (Morph, Hex VM, Perf FX, Totems, Stems, URL Patch, Combos, Portals, MIDI) verified.');

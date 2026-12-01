@@ -84,7 +84,7 @@ export class SdfHaecceityAudioBridge {
         }
 
         const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=8', import.meta.url).href;
-        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=6', import.meta.url).href;
+        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=7', import.meta.url).href;
 
         await Promise.all([
           ctx.audioWorklet.addModule(haecceityUrl),
@@ -128,9 +128,13 @@ export class SdfHaecceityAudioBridge {
           }
         };
 
-        // Route Haecceity Web DIRECTLY to speakers (100% pure, punchy, unmuffled Haecceity sound!)
-        // PLUS a clean parallel send into the 3D SDF acoustic reflection / foley worklet.
-        this.haecceityNode.connect(ctx.destination);
+        // Route Haecceity Web DIRECTLY to speakers via a unity-gain dry bypass gate (100% pure, punchy sound!),
+        // PLUS a clean parallel send into the 3D SDF acoustic reflection / foley / perf-FX worklet.
+        // When Tape Stop / Beat Repeat / DJ Filter is engaged, dryGainNode smoothly dips to 0 in 8ms.
+        this.dryGainNode = ctx.createGain();
+        this.dryGainNode.gain.value = 1.0;
+        this.haecceityNode.connect(this.dryGainNode);
+        this.dryGainNode.connect(ctx.destination);
         this.haecceityNode.connect(this.chamberNode);
         this.chamberNode.connect(ctx.destination);
 
@@ -171,6 +175,18 @@ export class SdfHaecceityAudioBridge {
       this.chamberNode.port.postMessage(msg);
     } else {
       this.pendingChamber.push(msg);
+    }
+  }
+
+  setPerfBypassDry(bypass) {
+    if (!this.ctx || !this.dryGainNode) return;
+    const now = this.ctx.currentTime;
+    const target = bypass ? 0.0 : 1.0;
+    try {
+      this.dryGainNode.gain.cancelScheduledValues(now);
+      this.dryGainNode.gain.setTargetAtTime(target, now, 0.008);
+    } catch (_) {
+      this.dryGainNode.gain.value = target;
     }
   }
 }

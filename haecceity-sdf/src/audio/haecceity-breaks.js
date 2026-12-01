@@ -409,12 +409,17 @@ export function applyHaecceityBreakToFrame(frame, breakDef, combatState = null) 
   const leechThreat = clamp(cs.leechThreat || 0, 0, 1);
   const wormThreat = clamp(cs.wormThreat || 0, 0, 1);
   const wardenCharge = clamp(cs.wardenCharge || 0, 0, 1);
+  const sirenThreat = clamp(cs.sirenThreat || 0, 0, 1);
+  const wraithThreat = clamp(cs.wraithThreat || 0, 0, 1);
+  const combo = clamp(cs.combo || 0, 0, 12);
   const hitFlash = clamp(cs.hitFlash || 0, 0, 1);
   const bossLimbs = cs.bossLimbs || null; // [kickAlive, drumAlive, unstableAlive, fxAlive]
 
-  // During Overclock (after banishing an enemy), snap to Amen Chop Jungle!
-  const activeBreak = overclock > 0.25 ? HAECCEITY_BREAKS[1] : breakDef;
-  const w = clamp(activeBreak.blendWeight + overclock * 0.12 + wardenCharge * 0.08, 0.55, 0.98);
+  // Combo >= 8 enters Breakcore Convergence; Overclock snaps to Amen Chop Jungle!
+  const activeBreak = combo >= 8
+    ? HAECCEITY_BREAKS[13] // Gabber Breakcore
+    : (overclock > 0.25 || combo >= 5 ? HAECCEITY_BREAKS[1] : breakDef);
+  const w = clamp(activeBreak.blendWeight + overclock * 0.12 + wardenCharge * 0.08 + combo * 0.01, 0.55, 0.98);
 
   const srcKick = Array.isArray(frame.kickPattern) ? frame.kickPattern : new Array(16).fill(0);
   const srcDrums = Array.isArray(frame.drumPattern) ? frame.drumPattern : Array.from({ length: 8 }, () => new Array(16).fill(0));
@@ -518,6 +523,25 @@ export function applyHaecceityBreakToFrame(frame, breakDef, combatState = null) 
     out.kick.drive1 = clamp((out.kick.drive1 ?? 0.45) + wardenCharge * 0.45, 0, 1.0);
     out.kick.sub = clamp((out.kick.sub ?? 0.7) + wardenCharge * 0.32, 0.3, 1.15);
     out.unstableParams.shaperDrive = clamp((out.unstableParams.shaperDrive ?? 0.3) + wardenCharge * 0.45, 0, 1.0);
+  }
+
+  // Phase-Siren harmonic tether: sweeps ambient cutoff & bends drum pitch slightly
+  if (sirenThreat > 0.18) {
+    out.drumPitchShift = Number(clamp((out.drumPitchShift || 0) + sirenThreat * 3.5, -12, 12).toFixed(2));
+    if (out.unstableDsp.ambientPreset) {
+      out.unstableDsp.ambientPreset.res = clamp((out.unstableDsp.ambientPreset.res ?? 0.25) + sirenThreat * 0.42, 0.05, 0.85);
+    }
+  }
+
+  // Mirror-Wraith flanking: sharpens IDM ghost ring / stereo comb
+  if (wraithThreat > 0.35) {
+    out.idm.wet = clamp(Math.max(out.idm.wet || 0, 0.65 + wraithThreat * 0.25), 0, 1);
+  }
+
+  // Combo escalation bonus (Layer 2 Amen Drive at 4+, Layer 3 Breakcore Convergence at 8+)
+  if (combo >= 4) {
+    out.bpm = Math.round(clamp(out.bpm + Math.min(18, (combo - 3) * 2.2), 60, 232));
+    out.idm.wet = clamp(Math.max(out.idm.wet || 0, 0.68 + (combo / 12) * 0.24), 0, 1);
   }
 
   // Convergence Boss stem dismantling:

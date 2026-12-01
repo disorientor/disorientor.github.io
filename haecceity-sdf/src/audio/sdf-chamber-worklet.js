@@ -1,15 +1,18 @@
 /**
- * Parallel 3D SDF Acoustic Chamber Send + Brutalist Foley Worklet (`sdf-chamber-processor`)
+ * Parallel 3D SDF Acoustic Chamber Send + Brutalist Foley + Performance FX + 3D Spatial Totems
+ * (`sdf-chamber-processor`)
  *
- * Runs strictly IN PARALLEL alongside Haecceity Web's untouched direct output:
- *  - NEVER muffles, filters, or attenuates Haecceity's dry kicks, drums, IDM, or unstable synth!
- *  - ZERO pseudo-melodic synth / ZERO arpeggiator / ZERO MumbleSpeak!
- *  - Outputs ONLY:
- *      1. Subtle 8-line Hadamard FDN early/late 3D wall reflections driven by the 8 SDF acoustic rays
- *         (plus stereo L/R wall skew & smooth sector-border reverb tail).
- *      2. Dry surface-matched architectural footsteps into the 3D walls.
- *      3. Tight, non-melodic brutalist mechanical/transient weapon foley (clicks, thuds, static bursts).
- *      4. Closed-loop acoustic energy monitor for optional audio-triggered bytecode erosion.
+ * Preserves Haecceity Web's untouched clean direct audio floor:
+ *  - When Performance Insert FX (Tape Stop / Beat Repeat / DJ Filter) are idle, Haecceity's
+ *    dry output goes straight to ctx.destination cleanly while this worklet adds ONLY:
+ *      1. 8-line Hadamard FDN early/late 3D wall reflections (with Chamber Freeze [9])
+ *      2. Surface-matched architectural footsteps & kinetic movement foley (dash, wall-bounce, slam)
+ *      3. Tight non-melodic brutalist weapon & combat foley (including on-beat crit chimes & portal warps)
+ *      4. Up to 4 physically spatialized 3D Sound Totems (Sub Drone, Euclid Bell, Acid Pulse, Granular Shimmer)
+ *      5. Closed-loop acoustic energy monitor for optional audio-triggered bytecode erosion
+ *  - When Tape Stop / Beat Repeat / DJ Filter is actively engaged, the bridge crossfades the dry path
+ *    to 0 in 8ms and this worklet outputs the sample-accurate master FX signal cleanly!
+ *  - Multi-Stem lossless capture posts Master + Dry + Wet chunks for Master or Stem WAV export.
  */
 
 const TAU = Math.PI * 2;
@@ -36,6 +39,32 @@ class DCBlock {
     this.x1 = x;
     this.y1 = Number.isFinite(y) ? y : 0;
     return this.y1;
+  }
+}
+
+class SimpleSVF {
+  constructor() {
+    this.ic1 = 0;
+    this.ic2 = 0;
+  }
+  process(v0, cutoffHz, q, sr) {
+    const fc = clamp(cutoffHz, 28, sr * 0.42);
+    const k = 1.0 / clamp(q, 0.4, 8.0);
+    const g = Math.tan(Math.PI * fc / sr);
+    const a1 = 1.0 / (1.0 + g * (g + k));
+    const a2 = g * a1;
+    const a3 = g * a2;
+    const v3 = v0 - this.ic2;
+    const v1 = a1 * this.ic1 + a2 * v3;
+    const v2 = this.ic2 + a2 * this.ic1 + a3 * v3;
+    this.ic1 = 2.0 * v1 - this.ic1;
+    this.ic2 = 2.0 * v2 - this.ic2;
+    if (!Number.isFinite(this.ic1) || !Number.isFinite(this.ic2)) {
+      this.ic1 = 0;
+      this.ic2 = 0;
+      return { low: 0, band: 0, high: 0 };
+    }
+    return { low: v2, band: v1, high: v0 - k * v1 - v2 };
   }
 }
 
@@ -103,9 +132,6 @@ class FootstepFoley {
   }
 }
 
-/**
- * Tight non-melodic brutalist mechanical/transient weapon foley (no cheesy synth melodies).
- */
 class WeaponFoley {
   constructor(sr) {
     this.sr = sr;
@@ -165,16 +191,13 @@ class WeaponFoley {
       let s = 0;
 
       if (v.weapon === 2 || v.weapon === 7) {
-        // Low hydraulic pressure thud / excision sub-drop
         const f = (v.weapon === 7 ? 95 : 130) * Math.exp(-u * 8.0) + 28;
         v.p1 = (v.p1 + f * dt) % 1;
         s = (Math.sin(TAU * v.p1) * Math.exp(-u * 5.0) * 0.55 + noise * Math.exp(-u * 14.0) * 0.25) * 0.42;
       } else if (v.weapon === 5) {
-        // Short digital static crunch
         const gate = (((v.age * 4000) | 0) & 3) ? 1 : 0.2;
         s = noise * gate * Math.exp(-u * 11.0) * 0.30;
       } else {
-        // Tight mechanical relay click / air impulse
         s = noise * Math.exp(-u * 20.0) * 0.26;
       }
 
@@ -198,9 +221,7 @@ class WeaponFoley {
 }
 
 /**
- * 3D Spatialized Enemy Audio Cues & Combat/Jump-Pad Brutalist Foley
- * - Up to 4 live panned enemy hums/telegraphs so you hear parasites orbiting behind you
- * - Non-melodic mechanical transients for jump pads, shockwave launches, hits, and banishes
+ * 3D Spatialized Enemy Audio Cues & Combat / Movement Brutalist Foley
  */
 class SpatialEnemyAudio {
   constructor(sr) {
@@ -215,15 +236,15 @@ class SpatialEnemyAudio {
       phase: 0,
       tickPhase: 0,
       rng: 0x4123,
-      lp: 0,
     }));
-    this.events = Array.from({ length: 4 }, () => ({
+    this.events = Array.from({ length: 6 }, () => ({
       active: false,
-      kind: 0, // 1=jumpPad, 2=shockwave, 3=enemyHit, 4=enemyKill, 5=playerHit
+      kind: 0, // 1=jumpPad, 2=shockwave, 3=enemyHit, 4=enemyKill, 5=playerHit, 6=dash, 7=wallBounce, 8=slam, 9=beatCrit, 10=portalWarp
       age: 0,
       dur: 0.2,
       pan: 0,
       p1: 0,
+      p2: 0,
       rng: 0x7711,
     }));
     this.evCursor = 0;
@@ -254,9 +275,17 @@ class SpatialEnemyAudio {
     ev.kind = kind | 0;
     ev.age = 0;
     ev.p1 = 0;
+    ev.p2 = 0;
     ev.pan = clamp(pan, -1, 1);
     ev.rng = ((ev.rng * 1664525) + 1013904223 + kind * 131) >>> 0;
-    ev.dur = kind === 4 ? 0.38 : (kind === 2 ? 0.34 : (kind === 1 ? 0.24 : 0.14));
+    if (kind === 10) ev.dur = 0.52;
+    else if (kind === 8) ev.dur = 0.44;
+    else if (kind === 4) ev.dur = 0.38;
+    else if (kind === 2) ev.dur = 0.34;
+    else if (kind === 1) ev.dur = 0.24;
+    else if (kind === 6) ev.dur = 0.18;
+    else if (kind === 9) ev.dur = 0.16;
+    else ev.dur = 0.14;
   }
 
   process() {
@@ -271,12 +300,9 @@ class SpatialEnemyAudio {
         c.active = false;
         continue;
       }
-      c.rng = (Math.imul(c.rng, 1664525) + 1013904223) >>> 0;
-      const n = (c.rng / 2147483648.0) - 1.0;
       let s = 0;
 
       if (c.type === 1) {
-        // Clock-Leech: crisp zero-noise metallic tick panned in 3D space (100% silent between ticks!)
         c.tickPhase = (c.tickPhase + 6.0 * dt) % 1;
         if (c.tickPhase < 0.055) {
           const env = Math.exp(-c.tickPhase * 52.0);
@@ -284,13 +310,25 @@ class SpatialEnemyAudio {
           s = Math.sin(TAU * c.phase) * env * 0.085;
         }
       } else if (c.type === 2) {
-        // Tape-Worm: clean low muted sub-pulse (no white noise hiss!)
         c.tickPhase = (c.tickPhase + 2.2 * dt) % 1;
         const env = 0.5 - 0.5 * Math.cos(TAU * c.tickPhase);
         c.phase = (c.phase + 64 * dt) % 1;
         s = Math.sin(TAU * c.phase) * env * 0.065;
+      } else if (c.type === 6) {
+        // Phase-Siren: pure singing harmonic sweep (zero hiss)
+        c.tickPhase = (c.tickPhase + 1.4 * dt) % 1;
+        const freq = 260 + Math.sin(TAU * c.tickPhase) * 90 + c.charge * 120;
+        c.phase = (c.phase + freq * dt) % 1;
+        s = Math.sin(TAU * c.phase) * 0.055;
+      } else if (c.type === 7) {
+        // Mirror-Wraith: crisp crystalline double-ping
+        c.tickPhase = (c.tickPhase + 4.5 * dt) % 1;
+        if (c.tickPhase < 0.07) {
+          const env = Math.exp(-c.tickPhase * 42.0);
+          c.phase = (c.phase + 1320 * dt) % 1;
+          s = Math.sin(TAU * c.phase) * env * 0.075;
+        }
       } else if (c.charge > 0.42) {
-        // Sub-Warden / Boss: clean pure-sine sub swell ONLY while actively charging a shockwave
         const f = 54 + c.charge * 52;
         c.phase = (c.phase + f * dt) % 1;
         s = Math.sin(TAU * c.phase) * (c.charge - 0.42) * 0.14;
@@ -317,30 +355,51 @@ class SpatialEnemyAudio {
       let s = 0;
 
       if (ev.kind === 1) {
-        // Jump-Pad pneumatic upward whoosh
         const f = 85 + u * 290;
         ev.p1 = (ev.p1 + f * dt) % 1;
         s = (Math.sin(TAU * ev.p1) * 0.45 + n * 0.35) * Math.sin(u * Math.PI) * 0.36;
       } else if (ev.kind === 2) {
-        // Sub-Warden shockwave release drop
         const f = 140 * Math.exp(-u * 6.0) + 32;
         ev.p1 = (ev.p1 + f * dt) % 1;
         s = (Math.sin(TAU * ev.p1) * 0.68 + n * Math.exp(-u * 9.0) * 0.32) * Math.exp(-u * 3.5) * 0.48;
       } else if (ev.kind === 3) {
-        // Enemy hit metallic fracture crunch
         const f = 320 * Math.exp(-u * 12.0) + 95;
         ev.p1 = (ev.p1 + f * dt) % 1;
         s = (Math.sin(TAU * ev.p1) * 0.4 + n * 0.6) * Math.exp(-u * 14.0) * 0.38;
       } else if (ev.kind === 4) {
-        // Enemy banish / Boss limb shatter sub-implosion
         const f = 180 * Math.exp(-u * 7.5) + 26;
         ev.p1 = (ev.p1 + f * dt) % 1;
         s = (Math.sin(TAU * ev.p1) * 0.62 + n * Math.exp(-u * 8.0) * 0.42) * Math.exp(-u * 3.2) * 0.56;
       } else if (ev.kind === 5) {
-        // Player hit by shockwave thump
         const f = 92 * Math.exp(-u * 10.0) + 30;
         ev.p1 = (ev.p1 + f * dt) % 1;
         s = (Math.sin(TAU * ev.p1) * 0.7 + n * 0.3) * Math.exp(-u * 9.0) * 0.52;
+      } else if (ev.kind === 6) {
+        // Beat-synced Dash pneumatic air-slice
+        const f = 240 * Math.exp(-u * 5.0) + 75;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.35 + n * 0.52) * Math.sin(u * Math.PI) * 0.34;
+      } else if (ev.kind === 7) {
+        // Wall-bounce / double-jump metallic spring impulse
+        const f = 160 + u * 340;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.55 + n * 0.25) * Math.exp(-u * 11.0) * 0.36;
+      } else if (ev.kind === 8) {
+        // Seismic Ground-Slam sub-drop
+        const f = 165 * Math.exp(-u * 9.5) + 28;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.78 + n * Math.exp(-u * 10.0) * 0.32) * Math.exp(-u * 3.0) * 0.62;
+      } else if (ev.kind === 9) {
+        // On-Beat Crit harmonic chime-snap
+        ev.p1 = (ev.p1 + 740 * dt) % 1;
+        ev.p2 = (ev.p2 + 1110 * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.55 + Math.sin(TAU * ev.p2) * 0.45) * Math.exp(-u * 12.0) * 0.28;
+      } else if (ev.kind === 10) {
+        // Dimensional Portal Warp sweep
+        const f = 90 + Math.sin(u * Math.PI) * 520;
+        ev.p1 = (ev.p1 + f * dt) % 1;
+        ev.p2 = (ev.p2 + (f * 1.5) * dt) % 1;
+        s = (Math.sin(TAU * ev.p1) * 0.5 + Math.sin(TAU * ev.p2) * 0.35) * Math.sin(u * Math.PI) * 0.45;
       }
 
       const gL = Math.sqrt(0.5 * (1.0 - ev.pan));
@@ -350,6 +409,268 @@ class SpatialEnemyAudio {
     }
 
     return [outL, outR];
+  }
+}
+
+/**
+ * 3D Spatial Sound Totems (up to 4 placeable in-world 3D Audio Emitters)
+ *  0 = SUB DRONE (resonant fifth rooted to chamber baseHz)
+ *  1 = EUCLID BELL (BPM-synced 5/16 FM metallic bell polyrhythm)
+ *  2 = ACID PULSE (BPM-synced resonant squelch 16th pulse)
+ *  3 = GRANULAR SHIMMER (octave-up micro-grain reflection cloud)
+ */
+class SpatialTotemSynth {
+  constructor(sr) {
+    this.sr = sr;
+    this.bpm = 140;
+    this.baseHz = 55;
+    this.stepPhase = 0;
+    this.lastStep = -1;
+    this.totems = Array.from({ length: 4 }, (_, idx) => ({
+      active: false,
+      type: idx % 4,
+      pan: 0,
+      gain: 0,
+      targetGain: 0,
+      pitch: 0.5,
+      p1: 0,
+      p2: 0,
+      env: 0,
+      svf: new SimpleSVF(),
+    }));
+    // Tiny ring buffer for Type 3 Granular Shimmer
+    this.grainSize = Math.max(4096, Math.floor(sr * 0.35));
+    this.grainBuf = new Float32Array(this.grainSize);
+    this.grainW = 0;
+    this.grainR = 0;
+  }
+
+  updateTotems(list) {
+    const arr = Array.isArray(list) ? list : [];
+    for (let i = 0; i < 4; i++) {
+      const t = this.totems[i];
+      const src = arr[i];
+      if (!src || !src.active) {
+        t.targetGain = 0;
+        continue;
+      }
+      t.active = true;
+      t.type = (src.type | 0) & 3;
+      t.pan = clamp(Number(src.pan) || 0, -1, 1);
+      t.pitch = clamp(Number(src.pitch ?? 0.5), 0, 1);
+      const dist = Math.max(0.4, Number(src.dist) || 3.0);
+      t.targetGain = clamp(1.0 / (0.65 + dist * 0.34), 0, 0.95);
+    }
+  }
+
+  process(playing, roomMono) {
+    const dt = 1.0 / this.sr;
+    this.grainBuf[this.grainW] = Number.isFinite(roomMono) ? roomMono : 0;
+    this.grainW = (this.grainW + 1) % this.grainSize;
+
+    let stepTrig = -1;
+    if (playing) {
+      this.stepPhase += (this.bpm / 60) * 4 * dt;
+      const curStep = Math.floor(this.stepPhase) & 15;
+      if (curStep !== this.lastStep) {
+        this.lastStep = curStep;
+        stepTrig = curStep;
+      }
+    }
+
+    let outL = 0;
+    let outR = 0;
+    const rootHz = clamp(this.baseHz || 55, 36, 130);
+
+    for (let i = 0; i < 4; i++) {
+      const t = this.totems[i];
+      t.gain += (t.targetGain - t.gain) * 0.002;
+      if (t.gain < 0.0015 || !playing) {
+        if (t.gain < 0.0015) t.active = false;
+        continue;
+      }
+
+      const pitchMul = Math.pow(2, (t.pitch - 0.5) * 2.0);
+      let s = 0;
+
+      if (t.type === 0) {
+        // 0: SUB DRONE — warm root + perfect fifth
+        const f1 = rootHz * pitchMul;
+        const f2 = f1 * 1.498;
+        t.p1 = (t.p1 + f1 * dt) % 1;
+        t.p2 = (t.p2 + f2 * dt) % 1;
+        s = (Math.sin(TAU * t.p1) * 0.65 + Math.sin(TAU * t.p2) * 0.35) * 0.14;
+      } else if (t.type === 1) {
+        // 1: EUCLID BELL — 5-in-16 Euclidean FM metallic chime
+        if (stepTrig >= 0 && (((stepTrig * 5 + i * 3) % 16) < 5)) {
+          t.env = 1.0;
+        }
+        t.env *= Math.exp(-dt * 9.5);
+        if (t.env > 0.002) {
+          const fc = rootHz * 4.0 * pitchMul;
+          t.p2 = (t.p2 + fc * 2.756 * dt) % 1;
+          const mod = Math.sin(TAU * t.p2) * 2.4 * t.env;
+          t.p1 = (t.p1 + fc * dt) % 1;
+          s = Math.sin(TAU * t.p1 + mod) * t.env * 0.18;
+        }
+      } else if (t.type === 2) {
+        // 2: ACID PULSE — 7-in-16 resonant saw squelch
+        if (stepTrig >= 0 && (((stepTrig * 7 + i * 5) % 16) < 7)) {
+          t.env = 1.0;
+        }
+        t.env *= Math.exp(-dt * 14.0);
+        if (t.env > 0.002) {
+          const noteMul = (stepTrig & 3) === 0 ? 1.0 : ((stepTrig & 2) ? 1.189 : 1.498);
+          const f = rootHz * 2.0 * pitchMul * noteMul;
+          t.p1 = (t.p1 + f * dt) % 1;
+          const saw = t.p1 * 2.0 - 1.0;
+          const filt = t.svf.process(saw, 220 + t.env * 2600, 4.5, this.sr);
+          s = fastTanh(filt.low * 1.6) * t.env * 0.16;
+        }
+      } else {
+        // 3: GRANULAR SHIMMER — octave-up double-speed windowed read from room buffer
+        const rate = 1.5 + t.pitch * 1.0;
+        this.grainR = (this.grainR + rate) % this.grainSize;
+        const rIdx = Math.floor(this.grainR);
+        const win = 0.5 - 0.5 * Math.cos(TAU * ((this.grainR % 2048) / 2048));
+        s = this.grainBuf[rIdx] * win * 0.42;
+      }
+
+      const gL = Math.sqrt(0.5 * (1.0 - t.pan));
+      const gR = Math.sqrt(0.5 * (1.0 + t.pan));
+      outL += s * t.gain * gL;
+      outR += s * t.gain * gR;
+    }
+
+    return [outL, outR];
+  }
+}
+
+/**
+ * Sample-Accurate DJ / Breakcore Master Performance FX:
+ *  - Tape Stop (smooth inertia ramp to 0 Hz & spin-up)
+ *  - Beat Repeat (BPM-synced 1/8, 1/16, 1/32 live stutter)
+ *  - Bipolar DJ Filter (-1 LPF <-> 0 pure bypass <-> +1 HPF)
+ */
+class MasterPerfFx {
+  constructor(sr) {
+    this.sr = sr;
+    this.bufSize = Math.max(8192, Math.floor(sr * 2.2));
+    this.bufL = new Float32Array(this.bufSize);
+    this.bufR = new Float32Array(this.bufSize);
+    this.w = 0;
+
+    this.tapeStop = false;
+    this.tapeRate = 1.0;
+    this.tapeReadPos = 0;
+
+    this.beatRepeatDiv = 0; // 0 = off, 8 / 16 / 32
+    this.repStart = 0;
+    this.repLen = 4096;
+    this.repPos = 0;
+    this.bpm = 148;
+
+    this.djFilter = 0; // -1..1
+    this.curFilter = 0;
+    this.svfL = new SimpleSVF();
+    this.svfR = new SimpleSVF();
+
+    this.activeBlend = 0;
+  }
+
+  setState({ tapeStop, beatRepeatDiv, djFilter, bpm }) {
+    if (typeof bpm === 'number' && bpm >= 30) this.bpm = bpm;
+    if (typeof tapeStop === 'boolean') {
+      if (tapeStop && !this.tapeStop) {
+        this.tapeReadPos = (this.w - 2 + this.bufSize) % this.bufSize;
+      }
+      this.tapeStop = tapeStop;
+    }
+    if (typeof beatRepeatDiv === 'number') {
+      const nextDiv = beatRepeatDiv | 0;
+      if (nextDiv > 0 && this.beatRepeatDiv !== nextDiv) {
+        const beatSamples = (60.0 / clamp(this.bpm, 40, 240)) * this.sr;
+        this.repLen = Math.round(clamp(beatSamples * (4.0 / nextDiv), 512, this.bufSize * 0.5));
+        this.repStart = (this.w - this.repLen + this.bufSize) % this.bufSize;
+        this.repPos = 0;
+      }
+      this.beatRepeatDiv = nextDiv;
+    }
+    if (typeof djFilter === 'number') {
+      this.djFilter = clamp(djFilter, -1, 1);
+    }
+  }
+
+  isEngaged() {
+    return this.tapeStop || this.tapeRate < 0.99 || this.beatRepeatDiv > 0 || Math.abs(this.djFilter) > 0.015 || Math.abs(this.curFilter) > 0.015;
+  }
+
+  readInterp(buf, pos) {
+    let p = pos % this.bufSize;
+    if (p < 0) p += this.bufSize;
+    const i0 = Math.floor(p);
+    const i1 = (i0 + 1) % this.bufSize;
+    const frac = p - i0;
+    return buf[i0] + (buf[i1] - buf[i0]) * frac;
+  }
+
+  process(inL, inR) {
+    // Always record incoming mix into ring buffer when not stopped/repeating
+    if (!this.tapeStop && this.beatRepeatDiv === 0) {
+      this.bufL[this.w] = inL;
+      this.bufR[this.w] = inR;
+      this.w = (this.w + 1) % this.bufSize;
+    }
+
+    const dt = 1.0 / this.sr;
+    const targetRate = this.tapeStop ? 0.0 : 1.0;
+    const rateSlew = this.tapeStop ? (1.0 - Math.exp(-dt * 4.8)) : (1.0 - Math.exp(-dt * 9.5));
+    this.tapeRate += (targetRate - this.tapeRate) * rateSlew;
+    if (!this.tapeStop && this.tapeRate > 0.994) this.tapeRate = 1.0;
+    if (this.tapeStop && this.tapeRate < 0.002) this.tapeRate = 0.0;
+
+    this.curFilter += (this.djFilter - this.curFilter) * (1.0 - Math.exp(-dt * 28.0));
+
+    let outL = inL;
+    let outR = inR;
+
+    if (this.beatRepeatDiv > 0) {
+      const idx = (this.repStart + this.repPos) % this.bufSize;
+      outL = this.bufL[idx];
+      outR = this.bufR[idx];
+      // Clickless 64-sample edge micro-window
+      const edge = Math.min(this.repPos, this.repLen - 1 - this.repPos);
+      if (edge < 64) {
+        const win = edge / 64.0;
+        outL *= win;
+        outR *= win;
+      }
+      this.repPos = (this.repPos + 1) % this.repLen;
+    } else if (this.tapeStop || this.tapeRate < 0.995) {
+      outL = this.readInterp(this.bufL, this.tapeReadPos) * clamp(this.tapeRate * 1.4, 0, 1);
+      outR = this.readInterp(this.bufR, this.tapeReadPos) * clamp(this.tapeRate * 1.4, 0, 1);
+      this.tapeReadPos = (this.tapeReadPos + this.tapeRate) % this.bufSize;
+    }
+
+    if (Math.abs(this.curFilter) > 0.015) {
+      if (this.curFilter < 0) {
+        const amt = -this.curFilter;
+        const hz = 160 * Math.pow(85, 1.0 - amt);
+        const q = 0.8 + amt * 3.2;
+        outL = this.svfL.process(outL, hz, q, this.sr).low;
+        outR = this.svfR.process(outR, hz, q, this.sr).low;
+      } else {
+        const amt = this.curFilter;
+        const hz = 55 * Math.pow(110, amt);
+        const q = 0.8 + amt * 2.8;
+        outL = this.svfL.process(outL, hz, q, this.sr).high;
+        outR = this.svfR.process(outR, hz, q, this.sr).high;
+      }
+    }
+
+    const want = this.isEngaged() ? 1.0 : 0.0;
+    this.activeBlend += (want - this.activeBlend) * (1.0 - Math.exp(-dt * 110.0));
+    return [outL, outR, this.activeBlend];
   }
 }
 
@@ -387,18 +708,25 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     this.curMorphWash = 0.0;
     this.bridgeBoost = 0.0;
 
+    this.chamberFreeze = false;
+
     this.weaponFoley = new WeaponFoley(this.sr);
     this.footsteps = new FootstepFoley(this.sr);
     this.enemyAudio = new SpatialEnemyAudio(this.sr);
+    this.totems = new SpatialTotemSynth(this.sr);
+    this.perfFx = new MasterPerfFx(this.sr);
     this.playing = false;
 
-    // Lossless stereo master capture buffer (posts 4096-sample chunks when recording)
+    // Multi-Stem lossless capture buffers (Master + Dry Haecceity + Wet Spatial Chamber)
     this.recording = false;
     this.recBufL = new Float32Array(4096);
     this.recBufR = new Float32Array(4096);
+    this.recDryL = new Float32Array(4096);
+    this.recDryR = new Float32Array(4096);
+    this.recWetL = new Float32Array(4096);
+    this.recWetR = new Float32Array(4096);
     this.recIdx = 0;
 
-    // Clean subtle parallel wet spatial room reflection return (never adds fuzz or masks Haecceity!)
     this.chamberGain = 0.14;
     this.masterGain = 0.90;
     this.autoErode = true;
@@ -427,6 +755,15 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     switch (msg.type) {
       case 'transport':
         if (typeof msg.playing === 'boolean') this.playing = msg.playing;
+        if (typeof msg.bpm === 'number' && msg.bpm >= 30) {
+          this.totems.bpm = msg.bpm;
+          this.perfFx.bpm = msg.bpm;
+        }
+        break;
+      case 'tape':
+        if (typeof msg.baseHz === 'number' && msg.baseHz > 20) {
+          this.totems.baseHz = msg.baseHz;
+        }
         break;
       case 'weaponFire':
         this.weaponFoley.trigger(msg.weapon || 1, msg.param ?? 128, !!msg.alt);
@@ -476,6 +813,13 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       case 'combatEvent':
         this.enemyAudio.triggerEvent(msg.kind || 3, msg.pan || 0);
         break;
+      case 'totems':
+        this.totems.updateTotems(msg.totems);
+        break;
+      case 'perfFx':
+        if (typeof msg.freeze === 'boolean') this.chamberFreeze = msg.freeze;
+        this.perfFx.setState(msg);
+        break;
       case 'record':
         this.recording = !!msg.active;
         if (!this.recording && this.recIdx > 0) {
@@ -483,6 +827,10 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
             type: 'recChunk',
             l: this.recBufL.slice(0, this.recIdx),
             r: this.recBufR.slice(0, this.recIdx),
+            dryL: this.recDryL.slice(0, this.recIdx),
+            dryR: this.recDryR.slice(0, this.recIdx),
+            wetL: this.recWetL.slice(0, this.recIdx),
+            wetR: this.recWetR.slice(0, this.recIdx),
           });
           this.recIdx = 0;
         } else if (this.recording) {
@@ -511,6 +859,7 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
     const y = new Float32Array(NUM_LINES);
     const baseWet = clamp(this.chamberGain, 0, 0.85);
+    const frozen = this.chamberFreeze;
 
     for (let i = 0; i < blockLen; i++) {
       this.curProximity += (this.targetProximity - this.curProximity) * slewParam;
@@ -519,17 +868,18 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       this.curMorphWash += (this.targetMorphWash - this.curMorphWash) * slewParam;
       this.bridgeBoost *= bridgeRel;
 
-      // Parallel send ONLY (dry Haecceity goes directly to ctx.destination cleanly!)
       const sendL = inL ? inL[i] : 0;
       const sendR = inR ? inR[i] : 0;
 
       const [wL, wR] = this.weaponFoley.process();
       const [fL, fR] = this.footsteps.process();
       const [eL, eR] = this.enemyAudio.process();
+      const [tL, tR] = this.totems.process(this.playing, 0.5 * (sendL + sendR));
 
-      // Keep enemy cues dry & panned cleanly (never recirculated into FDN feedback)
-      const excL = sendL * 0.36 + wL * 0.55 + fL * 0.65;
-      const excR = sendR * 0.36 + wR * 0.55 + fR * 0.65;
+      // When Chamber Freeze is active, close input gate and sustain infinite crystalline reflections!
+      const excGate = frozen ? 0.0 : 1.0;
+      const excL = (sendL * 0.36 + wL * 0.55 + fL * 0.65 + tL * 0.45) * excGate;
+      const excR = (sendR * 0.36 + wR * 0.55 + fR * 0.65 + tR * 0.45) * excGate;
 
       for (let k = 0; k < NUM_LINES; k++) {
         this.curDelaySamp[k] += (this.targetDelaySamp[k] - this.curDelaySamp[k]) * slewDelay;
@@ -539,10 +889,11 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
         this.curShimmer[k] += (this.targetShimmer[k] - this.curShimmer[k]) * slewParam;
 
         let s = this.delays[k].read(this.curDelaySamp[k]);
-        this.lp[k] += (s - this.lp[k]) * this.curDamp[k];
+        const effDamp = frozen ? Math.max(this.curDamp[k], 0.58) : this.curDamp[k];
+        this.lp[k] += (s - this.lp[k]) * effDamp;
         s = this.lp[k];
 
-        const sh = this.curShimmer[k] * 0.45;
+        const sh = (frozen ? 0.48 : this.curShimmer[k] * 0.45);
         if (sh > 0.02) {
           const ap = -sh * s + this.allpassState[k];
           this.allpassState[k] = s + sh * ap;
@@ -568,7 +919,8 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
       for (let k = 0; k < NUM_LINES; k++) {
         const inj = (k & 1) === 0 ? excL : excR;
-        const fbSig = fastTanh(mixed[k] * this.curFb[k] + inj * 0.34);
+        const fb = frozen ? 0.9965 : this.curFb[k];
+        const fbSig = fastTanh(mixed[k] * fb + inj * 0.34);
         this.delays[k].write(fbSig);
       }
 
@@ -577,22 +929,38 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const chL = (y[0] + y[2] - y[4] + y[6]) * 0.36 * skewL;
       const chR = (y[1] - y[3] + y[5] + y[7]) * 0.36 * skewR;
 
-      const wetReturn = clamp(baseWet * (0.60 + this.curEnclosure * 0.45 + this.curMorphWash * 0.40 + this.bridgeBoost * 0.45), 0, 0.72);
-      const finalL = fastTanh(this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45 + eL * 0.65) * this.masterGain);
-      const finalR = fastTanh(this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45 + eR * 0.65) * this.masterGain);
+      const freezeBoost = frozen ? 0.36 : 0.0;
+      const wetReturn = clamp(baseWet * (0.60 + this.curEnclosure * 0.45 + this.curMorphWash * 0.40 + this.bridgeBoost * 0.45) + freezeBoost, 0, 0.85);
+      const spatialL = fastTanh(this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45 + eL * 0.65 + tL * 0.72) * this.masterGain);
+      const spatialR = fastTanh(this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45 + eR * 0.65 + tR * 0.72) * this.masterGain);
+
+      // Process Master Performance FX on combined mix; crossfade in ONLY when engaged!
+      const [fxL, fxR, fxBlend] = this.perfFx.process(sendL + spatialL, sendR + spatialR);
+      const finalL = fastTanh(spatialL * (1.0 - fxBlend) + fxL * fxBlend);
+      const finalR = fastTanh(spatialR * (1.0 - fxBlend) + fxR * fxBlend);
 
       outL[i] = finalL;
       outR[i] = finalR;
 
       if (this.recording) {
-        this.recBufL[this.recIdx] = clamp(sendL + finalL, -1, 1);
-        this.recBufR[this.recIdx] = clamp(sendR + finalR, -1, 1);
+        const fullL = clamp(sendL * (1.0 - fxBlend) + finalL, -1, 1);
+        const fullR = clamp(sendR * (1.0 - fxBlend) + finalR, -1, 1);
+        this.recBufL[this.recIdx] = fullL;
+        this.recBufR[this.recIdx] = fullR;
+        this.recDryL[this.recIdx] = clamp(sendL, -1, 1);
+        this.recDryR[this.recIdx] = clamp(sendR, -1, 1);
+        this.recWetL[this.recIdx] = clamp(spatialL, -1, 1);
+        this.recWetR[this.recIdx] = clamp(spatialR, -1, 1);
         this.recIdx++;
         if (this.recIdx >= this.recBufL.length) {
           this.port.postMessage({
             type: 'recChunk',
             l: new Float32Array(this.recBufL),
             r: new Float32Array(this.recBufR),
+            dryL: new Float32Array(this.recDryL),
+            dryR: new Float32Array(this.recDryR),
+            wetL: new Float32Array(this.recWetL),
+            wetR: new Float32Array(this.recWetR),
           });
           this.recIdx = 0;
         }
@@ -618,7 +986,7 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
       if (this.erodeCooldownSamples > 0) {
         this.erodeCooldownSamples--;
-      } else if (this.autoErode && this.playing && this.rmsEnv > this.erodeThreshold) {
+      } else if (this.autoErode && this.playing && !frozen && this.rmsEnv > this.erodeThreshold) {
         let hottestLine = 0;
         let maxE = -1;
         for (let k = 0; k < NUM_LINES; k++) {

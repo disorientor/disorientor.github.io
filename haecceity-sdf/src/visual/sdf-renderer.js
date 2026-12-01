@@ -118,19 +118,35 @@ uniform float u_beamIntensity;
 uniform vec3 u_beamStart;     // 3D world muzzle position
 uniform vec3 u_beamEnd;       // 3D world impact position
 
-// Fixed-pool 3D SDF Entities (Clock-Leech, Tape-Worm, Sub-Warden, Boss), Jump Pads, Shockwave & Sky Beacon
+// Fixed-pool 3D SDF Entities (Clock-Leech, Tape-Worm, Sub-Warden, Boss, Siren, Wraith), Jump Pads, Shockwave, Beacon & Portal
 uniform vec4 u_entPosR[6];    // xyz = world pos, w = radius (<= 0 inactive)
-uniform vec4 u_entMeta[6];    // x = type (1..5), y = dmg (0..1), z = flash/stun, w = charge/carve
+uniform vec4 u_entMeta[6];    // x = type (1..7), y = dmg (0..1), z = flash/stun, w = charge/carve
 uniform vec4 u_padPos[2];     // xyz = world pos, w = radius
-uniform vec4 u_shockwave;     // xz = center, y = radius, w = intensity (0..1)
+uniform vec4 u_shockwave;     // xz = center, y = radius, w = intensity (>0 enemy, <0 player slam)
 uniform vec4 u_beacon;        // xz = world center, y = active (0/1), w = pulse
+uniform vec4 u_portal;        // xyz = portal center, w = radius (>0 active)
 
-// Spatial DAW uniforms (3D 16-Step Sequencer Arc + 3D Automation Path Looper)
+// Spatial DAW uniforms (3D 16-Step Sequencer Arc + 3D Automation Path Looper + 4 Placeable Sound Totems)
 uniform vec4 u_stepRingOrigin; // xyz = anchor (floorH), w = active (0/1)
 uniform vec4 u_stepRingMeta;   // x = yaw, y = currentStep (0..15), z = radius
 uniform float u_stepHeights[16];
 uniform vec4 u_pathOrb;        // xyz = orb pos, w = mode (0=off, 1=rec, 2=play)
 uniform vec4 u_pathNodes[8];   // xyz = spline node pos, w = active
+uniform vec4 u_totemPosType[4];// xyz = world pos, w = active ? (type+1) : 0
+uniform vec4 u_totemMeta[4];   // x = pitch (0..1), y = beatPhase (0..1)
+
+// Dynamic Colored 3D Point Lights + Audio/Gameplay Atmosphere
+uniform vec4 u_dynLight0;      // xyz = pos, w = intensity (muzzle/impact/slam)
+uniform vec3 u_dynLight0Col;
+uniform vec4 u_dynLight1;      // xyz = pos, w = intensity (nearest enemy/boss/portal/totem)
+uniform vec3 u_dynLight1Col;
+uniform float u_beatPhase;     // 0..1 quarter-note phase
+uniform float u_comboNorm;     // 0..1 combo escalation
+uniform float u_dashFx;        // 0..1 dash streak / speed warp
+uniform float u_freezeFx;      // 0..1 chamber freeze crystalline sheen
+uniform float u_sonarAge;      // 0..1 acoustic sonar ping wave
+uniform vec3 u_sonarOrigin;
+uniform int u_qualityTier;     // 0=retro (fast), 1=auto/balanced, 2=crisp (full shadows+reflections)
 
 uniform vec3 u_colBg;
 uniform vec3 u_colMain;
@@ -1003,7 +1019,7 @@ vec3 mapSDF(vec3 worldP) {
       float r1 = length(vec2(length(bq.xz) - r * 1.38, bq.y)) - r * 0.14;
       float r2 = length(vec2(length(bq.xy) - r * 1.24, bq.z)) - r * 0.11;
       dE = min(core, min(r1, r2));
-    } else {
+    } else if (etype == 5) {
       // Boss Stem-Limb: orbiting sculpted resonator pylon
       vec3 lq = q;
       lq.xz = rot2(lq.xz, -u_time * 1.6 + float(i));
@@ -1011,6 +1027,25 @@ vec3 mapSDF(vec3 worldP) {
       float pylon = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.05;
       float orb = length(lq - vec3(0.0, r * 0.85, 0.0)) - r * 0.34;
       dE = smin(pylon, orb, 0.14);
+    } else if (etype == 6) {
+      // Phase-Siren: dual counter-rotating harmonic rings + pulsing orb core
+      vec3 sq1 = q;
+      sq1.xz = rot2(sq1.xz, u_time * 2.2 + float(i));
+      sq1.yz = rot2(sq1.yz, 0.65);
+      vec3 sq2 = q;
+      sq2.xy = rot2(sq2.xy, -u_time * 2.8);
+      float ringA = length(vec2(length(sq1.xz) - r * 1.12, sq1.y)) - r * 0.12;
+      float ringB = length(vec2(length(sq2.xy) - r * 0.78, sq2.z)) - r * 0.10;
+      float core = length(q) - r * (0.36 + chargeOrCarve * 0.16);
+      dE = min(core, min(ringA, ringB));
+    } else {
+      // Mirror-Wraith: razor-faceted twisted double-prism crystal
+      vec3 wq = q;
+      wq.xz = rot2(wq.xz, u_time * 3.4 + wq.y * 2.0);
+      vec3 ap = abs(wq);
+      float shard = (ap.x * 1.15 + ap.y * 0.65 + ap.z * 1.15 - r * 1.25) * INV_SQRT3;
+      float halo = length(vec2(length(wq.xz) - r * 0.92, abs(wq.y) - r * 0.35)) - r * 0.09;
+      dE = min(shard, halo);
     }
 
     // SDF damage fracture & 2:SUB carving directly on the enemy silhouette (no HP bars!)
@@ -1049,14 +1084,15 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
-  // 6. Expanding Jumpable Sub-Warden / Boss Shockwave Ring
-  if (u_shockwave.w > 0.02) {
+  // 6. Expanding Jumpable Shockwave Ring (positive w = enemy crimson, negative w = player cyan/gold slam!)
+  float swAmt = abs(u_shockwave.w);
+  if (swAmt > 0.02) {
     vec3 sq = worldP - vec3(u_shockwave.x, u_floorH + 0.24, u_shockwave.z);
-    float ringD = length(vec2(length(sq.xz) - u_shockwave.y, sq.y)) - (0.11 + u_shockwave.w * 0.06);
+    float ringD = length(vec2(length(sq.xz) - u_shockwave.y, sq.y)) - (0.11 + swAmt * 0.07);
     if (ringD < bestD) {
       bestD = ringD;
       bestId = -21;
-      bestMat = 27;
+      bestMat = (u_shockwave.w < 0.0) ? 33 : 27;
     }
   }
 
@@ -1102,6 +1138,65 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
+  // 9. Spatial DAW: Up to 4 Placeable 3D Audio Sound Totems
+  for (int ti = 0; ti < 4; ti++) {
+    float tType = u_totemPosType[ti].w;
+    if (tType < 0.5) continue;
+    vec3 tq = worldP - u_totemPosType[ti].xyz;
+    if (length(tq) - 0.85 >= bestD) continue;
+    tq.xz = rot2(tq.xz, u_time * (1.2 + float(ti) * 0.4));
+    float dT = 100.0;
+    if (tType < 1.5) {
+      // 0: SUB DRONE — monolith + bass ring
+      float colD = sdCylY(tq, 0.18, 0.48);
+      float ringD = sdTorusXZ(tq - vec3(0.0, sin(u_time * 3.0) * 0.12, 0.0), vec2(0.38, 0.05));
+      dT = min(colD, ringD);
+    } else if (tType < 2.5) {
+      // 1: EUCLID BELL — levitating crystal octahedron + halo
+      vec3 ap = abs(tq);
+      float oct = (ap.x + ap.y + ap.z - 0.44) * INV_SQRT3;
+      float halo = sdTorusXY(tq, vec2(0.42, 0.04));
+      dT = min(oct, halo);
+    } else if (tType < 3.5) {
+      // 2: ACID PULSE — twisted double torus stack
+      vec3 aq = tq;
+      aq.xz = rot2(aq.xz, aq.y * 4.0);
+      float t1 = sdTorusXZ(aq - vec3(0.0, 0.18, 0.0), vec2(0.32, 0.08));
+      float t2 = sdTorusXZ(aq + vec3(0.0, 0.18, 0.0), vec2(0.32, 0.08));
+      dT = smin(t1, t2, 0.12);
+    } else {
+      // 3: GRANULAR SHIMMER — floating sphere + orbiting satellites
+      float core = length(tq) - 0.24;
+      vec3 sq = tq;
+      sq.xy = rot2(sq.xy, u_time * 2.5);
+      float sat = length(vec3(abs(sq.x) - 0.42, sq.y, sq.z)) - 0.09;
+      dT = min(core, sat);
+    }
+    if (dT < bestD) {
+      bestD = dT;
+      bestId = -60 - ti;
+      bestMat = 31;
+    }
+  }
+
+  // 10. Dimensional Portal Rift (swirling toroidal gateway opened on Boss defeat!)
+  if (u_portal.w > 0.05) {
+    vec3 pq = worldP - u_portal.xyz;
+    float pR = u_portal.w;
+    if (length(pq) - (pR + 0.45) < bestD) {
+      vec3 rpq = pq;
+      rpq.xz = rot2(rpq.xz, u_time * 0.9);
+      float frame = sdTorusXY(rpq, vec2(pR, 0.14 + 0.04 * sin(atan(rpq.y, rpq.x) * 6.0 - u_time * 6.0)));
+      float inner = length(vec3(rpq.xy, rpq.z * 3.5)) - pR * 0.72;
+      float dPort = min(frame, inner);
+      if (dPort < bestD) {
+        bestD = dPort;
+        bestId = -70;
+        bestMat = (frame < inner) ? 32 : 34;
+      }
+    }
+  }
+
   return vec3(bestD, float(bestId), float(bestMat));
 }
 
@@ -1125,6 +1220,52 @@ float calcAO(vec3 p, vec3 n) {
     sca *= 0.68;
   }
   return clamp(1.0 - 1.35 * occ, 0.14, 1.0);
+}
+
+// Fast 12-step soft SDF penumbra shadows along key directional light
+float calcSoftShadow(vec3 ro, vec3 rd, float mint, float maxt, float k) {
+  if (u_qualityTier == 0) return 1.0;
+  float res = 1.0;
+  float t = mint;
+  for (int i = 0; i < 12; i++) {
+    float h = mapSDF(ro + rd * t).x;
+    if (h < 0.004) return 0.14;
+    res = min(res, k * h / t);
+    t += clamp(h, 0.08, 1.15);
+    if (t > maxt) break;
+  }
+  return clamp(res, 0.14, 1.0);
+}
+
+vec3 sampleSkyDome(vec3 dir, vec3 voidFog, vec3 voidSky) {
+  float skyYaw = atan(dir.x, -dir.z) / TAU + 0.5;
+  float skyU = 1.0 - abs(fract(skyYaw * 2.0) * 2.0 - 1.0);
+  float skyV = clamp(0.5 + asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265, 0.01, 0.99);
+  vec3 skyCol = texture(u_bgTex, vec2(skyU, skyV)).rgb;
+  float skyElevMask = smoothstep(-0.04, 0.14, dir.y);
+  vec3 gradedSky = mix(voidFog, skyCol * 0.78 + voidSky * 0.16, skyElevMask);
+  return mix(voidSky, gradedSky, clamp(u_bgMix, 0.0, 1.0));
+}
+
+// Fast 1-bounce glossy reflection ray for reflective brutalist floor, crystals, tori & portals
+vec3 traceReflection(vec3 ro, vec3 rd, vec3 voidFog, vec3 voidSky) {
+  float t = 0.08;
+  for (int i = 0; i < 16; i++) {
+    vec3 p = ro + rd * t;
+    vec3 r = mapSDF(p);
+    if (r.x < 0.015) {
+      int m = int(r.z + 0.5);
+      vec3 base = mix(vec3(0.14, 0.18, 0.22), u_colMain, 0.55);
+      if (m >= 21 && m <= 27) base = mix(u_colAccent, vec3(1.0, 0.35, 0.24), 0.65);
+      else if (m == 28 || m == 29 || m == 31 || m == 32 || m == 33) base = mix(u_colMain, vec3(0.95, 0.96, 0.42), 0.55) * 1.4;
+      else if (m == 10 || m == 11) base = mix(u_colMain, u_colAccent, 0.65);
+      float atten = exp(-0.09 * t);
+      return mix(voidFog, base * (0.65 + u_kickEnv * 0.35), atten);
+    }
+    t += max(0.06, r.x * 1.15);
+    if (t > 14.0) break;
+  }
+  return sampleSkyDome(rd, voidFog, voidSky);
 }
 
 float bayer4(vec2 fragCoord) {
@@ -1218,9 +1359,10 @@ void main() {
     vec3 l2 = normalize(vec3(-0.75, 0.35, -0.55));
     float diff1 = max(dot(n, l1), 0.0);
     float diff2 = max(dot(n, l2), 0.0);
+    float sh = (t < 19.0 && diff1 > 0.05) ? calcSoftShadow(p + n * 0.03, l1, 0.08, 12.0, 8.5) : 1.0;
     float ao = calcAO(p, n);
     float rim = pow(clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0), 2.5);
-    float spec = pow(max(dot(reflect(-l1, n), -rd), 0.0), 22.0);
+    float spec = pow(max(dot(reflect(-l1, n), -rd), 0.0), 22.0) * sh;
     float pat = bytecodeTexture(p, inst, mat);
 
     vec3 surfTint = mix(vec3(0.16, 0.19, 0.21), u_colMain, 0.52);
@@ -1236,12 +1378,60 @@ void main() {
       surfTint = mix(u_colMain, vec3(0.58, 0.96, 0.72), 0.42);
     }
 
-    float audioPulse = 1.0 + u_kickEnv * 0.35 + u_chamberEnv * 0.25;
-    vec3 lit = surfTint * (0.22 + diff1 * 0.92 + diff2 * 0.34) * ao;
-    lit += surfTint * pat * (0.28 + u_chamberEnv * 0.18);
-    lit += vec3(0.95, 0.98, 1.0) * spec * (mat == 1 ? 0.08 : 0.38) * ao;
-    lit += mix(u_colMain, u_colAccent, 0.45) * rim * (0.42 + u_kickEnv * 0.45) * audioPulse;
+    float audioPulse = 1.0 + u_kickEnv * 0.38 + u_chamberEnv * 0.25;
+    vec3 lit = surfTint * (0.20 + diff1 * 0.96 * sh + diff2 * 0.34) * ao;
+    lit += surfTint * pat * (0.28 + u_chamberEnv * 0.18 + u_kickEnv * 0.14);
+    lit += vec3(0.95, 0.98, 1.0) * spec * (mat == 1 ? 0.12 : 0.44) * ao;
+    lit += mix(u_colMain, u_colAccent, 0.45) * rim * (0.42 + u_kickEnv * 0.45 + u_comboNorm * 0.28) * audioPulse;
     lit += u_colMain * pow(stepsNorm, 2.4) * 0.26;
+
+    // Audio-reactive floor pulse wave synced to quarter-note beatPhase
+    if (mat == 1) {
+      float radFromSec = length(p.xz - u_sectorOrigin.xz);
+      float beatWave = 1.0 - smoothstep(0.0, 0.55, abs(fract(radFromSec * 0.12 - u_beatPhase) - 0.5) * 6.0);
+      lit += mix(u_colMain, u_colAccent, u_comboNorm) * beatWave * (0.08 + u_kickEnv * 0.24);
+    }
+
+    // Dynamic Colored 3D Point Light #0 (Muzzle Flash / Weapon Impact / Player Ground-Slam)
+    if (u_dynLight0.w > 0.02) {
+      vec3 toL0 = u_dynLight0.xyz - p;
+      float d0 = length(toL0);
+      float att0 = u_dynLight0.w / (1.0 + d0 * d0 * 0.22);
+      float ndl0 = max(dot(n, toL0 / max(0.001, d0)), 0.15);
+      lit += u_dynLight0Col * att0 * ndl0 * 1.15;
+    }
+
+    // Dynamic Colored 3D Point Light #1 (Nearest Enemy / Boss Core / Portal / Sound Totem)
+    if (u_dynLight1.w > 0.02) {
+      vec3 toL1 = u_dynLight1.xyz - p;
+      float d1 = length(toL1);
+      float att1 = u_dynLight1.w / (1.0 + d1 * d1 * 0.26);
+      float ndl1 = max(dot(n, toL1 / max(0.001, d1)), 0.12);
+      lit += u_dynLight1Col * att1 * ndl1 * 0.95;
+    }
+
+    // 1-Bounce Glossy Reflections on wet brutalist floor, crystal octahedra, tori & totems!
+    if (u_qualityTier >= 1 && t < 16.5 && (mat == 1 || mat == 4 || mat == 5 || mat == 31 || mat == 32)) {
+      vec3 refDir = reflect(rd, n);
+      vec3 refCol = traceReflection(p + n * 0.03, refDir, voidFog, voidSky);
+      float fresnel = 0.04 + 0.52 * pow(clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0), 3.6);
+      float refStrength = (mat == 1) ? (0.28 + fresnel * 0.42) : (0.34 + fresnel * 0.55);
+      lit = mix(lit, lit + refCol * refStrength, 0.85);
+    }
+
+    // Acoustic Sonar Ping Ring (visualizing the 8 FDN acoustic ray probe shell!)
+    if (u_sonarAge > 0.005 && u_sonarAge < 1.0) {
+      float sDist = length(p - u_sonarOrigin);
+      float sRad = u_sonarAge * 13.5;
+      float sRing = 1.0 - smoothstep(0.0, 0.42, abs(sDist - sRad));
+      lit += vec3(0.32, 0.98, 0.84) * sRing * (1.0 - u_sonarAge) * 1.45;
+    }
+
+    // Chamber Freeze crystalline frost sheen!
+    if (u_freezeFx > 0.02) {
+      float frost = 0.4 + 0.6 * rim;
+      lit = mix(lit, lit * vec3(0.75, 0.96, 1.15) + vec3(0.20, 0.65, 0.95) * frost * 0.42, u_freezeFx * 0.55);
+    }
 
     if (inst == u_hoverInst && u_hoverInst >= 0) {
       float scan = 0.5 + 0.5 * sin(gl_FragCoord.y * 1.35 - u_time * 14.0);
@@ -1296,8 +1486,8 @@ void main() {
       lit = mix(lit, mix(u_colAccent, u_colMain, 0.45) * (0.48 + rim * 1.15), 0.45);
     }
 
-    // Distinct enemy / jump-pad / shockwave shading (zero UI health bars — read damage right off the SDF!)
-    if (mat >= 21 && mat <= 25) {
+    // Distinct enemy / jump-pad / shockwave / totem / portal shading (zero UI health bars!)
+    if (mat >= 21 && mat <= 27 && mat != 26 && mat != 27) {
       int ei = clamp(-10 - inst, 0, 5);
       float dmg = u_entMeta[ei].y;
       float flashStun = u_entMeta[ei].z;
@@ -1307,20 +1497,40 @@ void main() {
       else if (mat == 23) eBase = mix(vec3(0.98, 0.56, 0.16), vec3(1.0, 0.18, 0.12), charge); // Sub-Warden amber->hot
       else if (mat == 24) eBase = vec3(1.0, 0.22, 0.68); // Convergence Boss Core magenta
       else if (mat == 25) eBase = vec3(0.26, 0.92, 1.0); // Boss Stem-Limb cyan
-
+      else if (mat == 26) eBase = vec3(0.74, 0.38, 1.0); // (reserved)
       float crack = smoothstep(0.62 - dmg * 0.45, 0.95, abs(sin(p.x * 22.0 + p.y * 19.0) * cos(p.z * 21.0)));
       lit = mix(vec3(0.08, 0.09, 0.11), eBase, 0.42 + rim * 0.55) * (0.35 + diff1 * 1.1 + diff2 * 0.4) * ao;
       lit += eBase * (rim * (1.25 + u_kickEnv * 0.6) + crack * dmg * 1.6);
       if (mat == 23 || mat == 24) lit += vec3(1.0, 0.48, 0.18) * charge * (0.55 + rim * 0.9);
       if (flashStun > 0.05) lit = mix(lit, vec3(1.0, 0.96, 0.85) * 1.65, clamp(flashStun * 0.78, 0.0, 0.9));
+    } else if (mat == 26 && inst <= -10 && inst >= -15) {
+      // Phase-Siren (etype == 6 -> mat 26 with enemy inst -10..-15)
+      int ei = clamp(-10 - inst, 0, 5);
+      float dmg = u_entMeta[ei].y;
+      float flashStun = u_entMeta[ei].z;
+      float charge = u_entMeta[ei].w;
+      vec3 eBase = mix(vec3(0.72, 0.36, 1.0), vec3(0.32, 0.98, 0.96), charge);
+      lit = mix(vec3(0.08, 0.08, 0.14), eBase, 0.5 + rim * 0.5) * (0.4 + diff1) * ao + eBase * (rim * 1.45 + dmg * 0.9);
+      if (flashStun > 0.05) lit = mix(lit, vec3(1.0), clamp(flashStun * 0.8, 0.0, 0.9));
+    } else if (mat == 27 && inst <= -10 && inst >= -15) {
+      // Mirror-Wraith (etype == 7 -> mat 27 with enemy inst -10..-15)
+      int ei = clamp(-10 - inst, 0, 5);
+      float dmg = u_entMeta[ei].y;
+      float flashStun = u_entMeta[ei].z;
+      vec3 eBase = vec3(0.92, 0.98, 1.0);
+      lit = mix(vec3(0.14, 0.18, 0.24), eBase, 0.55 + rim * 0.45) * (0.4 + diff1 * 1.2) + vec3(0.35, 0.95, 1.0) * rim * 1.6 + vec3(1.0, 0.25, 0.7) * dmg * 1.2;
+      if (flashStun > 0.05) lit = mix(lit, vec3(1.0, 0.95, 0.4), clamp(flashStun * 0.8, 0.0, 0.9));
     } else if (mat == 26) {
       // Kick-Synced Jump Pad concentric pulsing rings
       float pulse = 0.55 + 0.45 * sin(length(p.xz) * 14.0 - u_time * 12.0);
       vec3 padCol = mix(vec3(0.18, 0.95, 0.86), vec3(0.95, 0.98, 0.35), pulse);
       lit = padCol * (0.65 + u_kickEnv * 0.95 + rim * 0.8);
     } else if (mat == 27) {
-      // Expanding Jumpable Shockwave Ring
-      lit = mix(vec3(1.0, 0.28, 0.16), vec3(1.0, 0.95, 0.62), 0.45 + 0.55 * rim) * (1.35 + u_shockwave.w * 1.2);
+      // Expanding Jumpable Enemy Shockwave Ring
+      lit = mix(vec3(1.0, 0.28, 0.16), vec3(1.0, 0.95, 0.62), 0.45 + 0.55 * rim) * (1.35 + abs(u_shockwave.w) * 1.2);
+    } else if (mat == 33) {
+      // Player Ground-Slam Friendly Seismic Shockwave Ring!
+      lit = mix(vec3(0.22, 0.94, 1.0), vec3(0.98, 0.95, 0.34), 0.4 + 0.6 * rim) * (1.45 + abs(u_shockwave.w) * 1.3);
     } else if (mat == 28 || mat == 29) {
       // Spatial DAW 16-Step Sequencer Pillars (29 = active playhead step!)
       vec3 pCol = (mat == 29) ? vec3(0.98, 0.94, 0.28) : vec3(0.24, 0.88, 0.96);
@@ -1331,6 +1541,25 @@ void main() {
       // Spatial DAW 3D Automation Path Orb & Spline Nodes
       vec3 orbCol = (u_pathOrb.w < 1.5) ? vec3(1.0, 0.22, 0.24) : vec3(0.32, 0.98, 0.72);
       lit = orbCol * (1.1 + rim * 1.1 + u_kickEnv * 0.5);
+    } else if (mat == 31) {
+      // Spatial DAW 3D Placeable Sound Totems (color-coded by voice type!)
+      int ti = clamp(-60 - inst, 0, 3);
+      float tt = u_totemPosType[ti].w;
+      vec3 tCol = vec3(0.22, 0.90, 1.0); // 0: SUB DRONE cyan
+      if (tt > 3.5) tCol = vec3(0.84, 0.55, 1.0); // 3: SHIMMER violet
+      else if (tt > 2.5) tCol = vec3(0.68, 1.0, 0.26); // 2: ACID PULSE acid-lime
+      else if (tt > 1.5) tCol = vec3(1.0, 0.88, 0.28); // 1: EUCLID BELL gold
+      float pulse = 0.72 + 0.28 * sin(u_beatPhase * TAU);
+      lit = mix(vec3(0.08, 0.10, 0.12), tCol, 0.52 + rim * 0.48) * (0.4 + diff1) * ao + tCol * (0.55 + rim * 1.15) * pulse;
+    } else if (mat == 32 || mat == 34) {
+      // Dimensional Portal Rift (32 = obsidian-gold torus frame, 34 = swirling plasma vortex!)
+      if (mat == 32) {
+        lit = mix(vec3(0.12, 0.14, 0.18), vec3(0.32, 0.96, 1.0), rim) * (0.6 + diff1) + vec3(1.0, 0.28, 0.78) * rim * 1.4;
+      } else {
+        vec3 lp = p - u_portal.xyz;
+        float swirl = sin(atan(lp.y, lp.x) * 5.0 - length(lp.xy) * 10.0 - u_time * 8.0);
+        lit = mix(vec3(0.22, 0.92, 1.0), vec3(1.0, 0.26, 0.74), 0.5 + 0.5 * swirl) * (1.25 + u_kickEnv * 0.5);
+      }
     }
 
     if (u_sectorPulse > 0.01 && inst >= 0) {
@@ -1438,8 +1667,11 @@ void main() {
         wCol = mix(u_weaponAccent, vec3(1.0), 0.42 + u_weaponFlash * 0.50) * (1.35 + u_weaponHeat * 1.05 + u_kickEnv * 0.3);
       }
 
-      // Muzzle flash wash across the sculpted metal & copper
+      // Muzzle flash wash + Combo Overclock plasma aura across the sculpted metal & copper
       wCol += mix(u_weaponColor, vec3(1.0), 0.45) * wFlash * (0.42 + wDiff1 * 0.65);
+      if (u_comboNorm > 0.25) {
+        wCol += mix(u_weaponColor, vec3(1.0, 0.92, 0.35), u_comboNorm) * wRim * u_comboNorm * 0.75;
+      }
       col = wCol;
     } else if (u_weaponFlash > 0.04) {
       // Soft 3D volumetric muzzle flash bloom right at the barrel tip!
@@ -1452,6 +1684,14 @@ void main() {
       float dM = length(vrd * tM - muzzleV);
       col += mix(u_weaponColor, vec3(1.0), 0.5) * exp(-dM * 15.0) * u_weaponFlash * 1.3;
     }
+  }
+
+  // Beat-Synced Dash radial kinetic speed streaks at viewport edge
+  if (u_dashFx > 0.02) {
+    float rEdge = smoothstep(0.35, 1.25, length(ndc));
+    float ang = atan(ndc.y, ndc.x);
+    float rays = smoothstep(0.65, 0.98, sin(ang * 24.0 + u_time * 32.0));
+    col += mix(u_weaponColor, vec3(1.0), 0.45) * rEdge * (0.25 + rays * 0.55) * u_dashFx;
   }
 
   float vig = 1.0 - dot(ndc * 0.44, ndc * 0.44);
@@ -1520,12 +1760,32 @@ export class SdfHaecceityRenderer {
     this.padPos = new Float32Array(8);
     this.shockwaveVec = new Float32Array(4);
     this.beaconVec = new Float32Array(4);
+    this.portalVec = new Float32Array(4);
 
     this.stepRingOriginVec = new Float32Array(4);
     this.stepRingMetaVec = new Float32Array(4);
     this.stepHeightsArr = new Float32Array(16);
     this.pathOrbVec = new Float32Array(4);
     this.pathNodesArr = new Float32Array(32);
+    this.totemPosTypeArr = new Float32Array(16);
+    this.totemMetaArr = new Float32Array(16);
+
+    // Adaptive Dynamic Resolution & Quality Mode ('retro' | 'auto' | 'crisp')
+    this.qualityMode = 'auto';
+    this.adaptiveScale = 0.62;
+    this.frameTimeEma = 16.6;
+
+    // Extra visual atmosphere & camera punch state
+    this.fxState = {
+      beatPhase: 0,
+      comboNorm: 0,
+      dashFx: 0,
+      freezeFx: 0,
+      screenShake: 0,
+      fovBoost: 0,
+      sonarAge: 0,
+      sonarOrigin: [0, 0, 0],
+    };
 
     this.state = {
       x: 0.5,
@@ -1791,20 +2051,47 @@ export class SdfHaecceityRenderer {
     if (pulse > 0) this.state.sectorPulse = pulse;
   }
 
-  setWorldEntities(entPosR, entMeta, padPos, shockwaveVec, beaconVec) {
+  setWorldEntities(entPosR, entMeta, padPos, shockwaveVec, beaconVec, portalVec = null) {
     if (entPosR) this.entPosR.set(entPosR);
     if (entMeta) this.entMeta.set(entMeta);
     if (padPos) this.padPos.set(padPos);
     if (shockwaveVec) this.shockwaveVec.set(shockwaveVec);
     if (beaconVec) this.beaconVec.set(beaconVec);
+    if (portalVec) this.portalVec.set(portalVec);
   }
 
-  setDawVisuals(stepRingOrigin, stepRingMeta, stepHeights, pathOrb, pathNodes) {
+  setDawVisuals(stepRingOrigin, stepRingMeta, stepHeights, pathOrb, pathNodes, totemPosType = null, totemMeta = null) {
     if (stepRingOrigin) this.stepRingOriginVec.set(stepRingOrigin);
     if (stepRingMeta) this.stepRingMetaVec.set(stepRingMeta);
     if (stepHeights) this.stepHeightsArr.set(stepHeights);
     if (pathOrb) this.pathOrbVec.set(pathOrb);
     if (pathNodes) this.pathNodesArr.set(pathNodes);
+    if (totemPosType) this.totemPosTypeArr.set(totemPosType);
+    if (totemMeta) this.totemMetaArr.set(totemMeta);
+  }
+
+  setQualityMode(mode) {
+    if (mode === 'retro' || mode === 'auto' || mode === 'crisp') {
+      this.qualityMode = mode;
+      if (mode === 'retro') this.adaptiveScale = 0.46;
+      else if (mode === 'crisp') this.adaptiveScale = 0.78;
+      else this.adaptiveScale = 0.62;
+    }
+  }
+
+  setAtmosphere(patch) {
+    if (!patch) return;
+    if (typeof patch.beatPhase === 'number') this.fxState.beatPhase = patch.beatPhase;
+    if (typeof patch.comboNorm === 'number') this.fxState.comboNorm = clamp(patch.comboNorm, 0, 1);
+    if (typeof patch.dashFx === 'number') this.fxState.dashFx = clamp(patch.dashFx, 0, 1);
+    if (typeof patch.freezeFx === 'number') this.fxState.freezeFx = clamp(patch.freezeFx, 0, 1);
+    if (typeof patch.screenShake === 'number') this.fxState.screenShake = clamp(patch.screenShake, 0, 1.2);
+    if (typeof patch.fovBoost === 'number') this.fxState.fovBoost = clamp(patch.fovBoost, -0.25, 0.35);
+  }
+
+  triggerSonarPing(origin) {
+    this.fxState.sonarAge = 0.01;
+    if (Array.isArray(origin)) this.fxState.sonarOrigin = [...origin];
   }
 
   setVisual(visual, x, y) {
@@ -1882,16 +2169,29 @@ export class SdfHaecceityRenderer {
     const cfg = this.visualCfg;
 
     const nowMs = performance.now();
-    const dt = clamp((nowMs - this.lastRenderMs) / 1000.0, 0.004, 0.05);
+    const rawDtMs = nowMs - this.lastRenderMs;
+    const dt = clamp(rawDtMs / 1000.0, 0.004, 0.05);
     this.lastRenderMs = nowMs;
+
+    // Adaptive Dynamic Resolution controller targeting smooth 60fps
+    if (rawDtMs > 2 && rawDtMs < 120) {
+      this.frameTimeEma = this.frameTimeEma * 0.92 + rawDtMs * 0.08;
+    }
+    if (this.qualityMode === 'auto' && this.frameCount > 24 && (this.frameCount % 20) === 0) {
+      if (this.frameTimeEma > 21.5) this.adaptiveScale = Math.max(0.44, this.adaptiveScale - 0.04);
+      else if (this.frameTimeEma < 15.2) this.adaptiveScale = Math.min(0.76, this.adaptiveScale + 0.02);
+    }
 
     this.stepSpringTape(dt);
 
     const vw = Math.max(320, this.canvas.clientWidth || window.innerWidth);
     const vh = Math.max(200, this.canvas.clientHeight || window.innerHeight);
     const aspect = vw / vh;
-    const lowW = clamp(Math.round(vw * 0.50), 400, 640);
-    const lowH = clamp(Math.round(lowW / aspect), 230, 400);
+    const maxLowW = this.qualityMode === 'crisp' ? 960 : (this.qualityMode === 'retro' ? 540 : 840);
+    const lowW = clamp(Math.round(vw * this.adaptiveScale), 380, maxLowW);
+    const lowH = clamp(Math.round(lowW / aspect), 220, Math.round(maxLowW / 1.4));
+
+    const qualityTier = this.qualityMode === 'retro' ? 0 : (this.qualityMode === 'crisp' ? 2 : (this.adaptiveScale < 0.48 ? 0 : 1));
 
     const camFxActive = cfg.glitchMode !== 'clean' && (cfg.glitchLayer === 'cam-subtle' || cfg.glitchLayer === 'cam-full');
     const skyGlitchActive = cfg.glitchMode !== 'clean' && cfg.glitchLayer === 'skybox';
@@ -1909,6 +2209,10 @@ export class SdfHaecceityRenderer {
     s.writeFlash *= 0.89;
     s.fxAmt = Math.max(0, s.fxAmt - dt * 1.45);
     s.sectorPulse = Math.max(0, s.sectorPulse - dt * 1.15);
+    if (this.fxState.sonarAge > 0) {
+      this.fxState.sonarAge += dt * 1.05;
+      if (this.fxState.sonarAge >= 1.0) this.fxState.sonarAge = 0;
+    }
     this.frameCount++;
 
     // =========================================================================
@@ -1971,8 +2275,67 @@ export class SdfHaecceityRenderer {
     // =========================================================================
     // PASS 1: DUAL-SECTOR 3D SDF-VM WORLD + 3D VOLUMETRIC BEAMS + 3D FPS WEAPONS
     // =========================================================================
-    const sdfFbo = this.createFbo('sdfLow', lowW, lowH, { nearest: true });
+    const sdfFbo = this.createFbo('sdfLow', lowW, lowH, { nearest: this.qualityMode === 'retro' });
     const basis = computeCameraBasis(cam);
+
+    // Apply kinetic camera screen-shake + dynamic FOV punch (without mutating gameplay cam!)
+    const shake = this.fxState.screenShake || 0;
+    const roShaken = shake > 0.01
+      ? [
+          basis.ro[0] + Math.sin(t * 68.0) * shake * 0.065,
+          basis.ro[1] + Math.cos(t * 79.0) * shake * 0.055,
+          basis.ro[2] + Math.sin(t * 53.0) * shake * 0.065,
+        ]
+      : basis.ro;
+    const effFov = clamp(basis.fovScale - (this.fxState.fovBoost || 0) - this.fxState.dashFx * 0.22, 0.96, 1.65);
+
+    // Compute real-time Dynamic Colored 3D Point Lights
+    // Light 0: Muzzle flash / weapon impact / ground-slam wave
+    const wp = s.weapon;
+    const bm = s.beam;
+    let l0Pos = bm.intensity > 0.05 ? bm.end : roShaken;
+    let l0Int = Math.max(wp.flash * 1.55, bm.intensity * 1.35, s.fxAmt * 1.25);
+    let l0Col = wp.color;
+    if (this.shockwaveVec[3] < -0.05) {
+      l0Pos = [this.shockwaveVec[0], this.floorH + 0.8, this.shockwaveVec[2]];
+      l0Int = Math.max(l0Int, Math.abs(this.shockwaveVec[3]) * 2.2);
+      l0Col = [0.28, 0.96, 1.0];
+    }
+
+    // Light 1: Active Portal Rift > Boss Core > Nearest Enemy > Active Sound Totem
+    let l1Pos = [s.sectorOrigin[0], this.floorH + 2.0, s.sectorOrigin[2]];
+    let l1Int = 0.0;
+    let l1Col = [1.0, 0.35, 0.24];
+    if (this.portalVec[3] > 0.05) {
+      l1Pos = [this.portalVec[0], this.portalVec[1], this.portalVec[2]];
+      l1Int = 2.0 + s.kickEnv * 0.8;
+      l1Col = [0.85, 0.32, 1.0];
+    } else {
+      let bestDist2 = Infinity;
+      for (let i = 0; i < 6; i++) {
+        const er = this.entPosR[i * 4 + 3];
+        if (er <= 0.01) continue;
+        const ex = this.entPosR[i * 4], ey = this.entPosR[i * 4 + 1], ez = this.entPosR[i * 4 + 2];
+        const d2 = (ex - roShaken[0]) ** 2 + (ey - roShaken[1]) ** 2 + (ez - roShaken[2]) ** 2;
+        if (d2 < bestDist2) {
+          bestDist2 = d2;
+          l1Pos = [ex, ey, ez];
+          const et = Math.round(this.entMeta[i * 4]);
+          l1Int = 1.25 + this.entMeta[i * 4 + 3] * 1.1;
+          l1Col = et === 4 ? [1.0, 0.24, 0.70]
+            : et === 5 ? [0.26, 0.92, 1.0]
+              : et === 2 ? [0.76, 0.96, 0.22]
+                : et === 6 ? [0.72, 0.38, 1.0]
+                  : [1.0, 0.42, 0.18];
+        }
+      }
+      if (l1Int < 0.05 && this.totemPosTypeArr[3] > 0.5) {
+        l1Pos = [this.totemPosTypeArr[0], this.totemPosTypeArr[1], this.totemPosTypeArr[2]];
+        l1Int = 1.1 + s.kickEnv * 0.5;
+        l1Col = [0.28, 0.92, 1.0];
+      }
+    }
+
     const pal = s.palette || v?.palette || {
       a: [0.02, 0.03, 0.04],
       b: [0.28, 0.85, 0.92],
@@ -1994,11 +2357,11 @@ export class SdfHaecceityRenderer {
 
     this.setUniform(this.sdfProg, 'u_resolution', [lowW, lowH]);
     this.setUniform(this.sdfProg, 'u_time', t);
-    this.setUniform(this.sdfProg, 'u_camPos', basis.ro);
+    this.setUniform(this.sdfProg, 'u_camPos', roShaken);
     this.setUniform(this.sdfProg, 'u_camFwd', basis.forward);
     this.setUniform(this.sdfProg, 'u_camRight', basis.right);
     this.setUniform(this.sdfProg, 'u_camUp', basis.up);
-    this.setUniform(this.sdfProg, 'u_fovScale', basis.fovScale);
+    this.setUniform(this.sdfProg, 'u_fovScale', effFov);
     this.setUniform(this.sdfProg, 'u_sectorOrigin', s.sectorOrigin);
     this.setUniform(this.sdfProg, 'u_sectorOriginB', this.sectorOriginB);
     this.setInt(this.sdfProg, 'u_hasB', this.hasNeighborB ? 1 : 0);
@@ -2020,7 +2383,6 @@ export class SdfHaecceityRenderer {
     this.setUniform(this.sdfProg, 'u_nopAmt', s.nopAmt);
 
     // Bind True 3D View-Space FPS Weapon uniforms
-    const wp = s.weapon;
     this.setInt(this.sdfProg, 'u_weaponVisible', wp.visible ? 1 : 0);
     this.setInt(this.sdfProg, 'u_weaponIdx', wp.idx);
     this.setUniform(this.sdfProg, 'u_weaponRecoil', wp.recoil);
@@ -2034,7 +2396,6 @@ export class SdfHaecceityRenderer {
     this.setUniform(this.sdfProg, 'u_weaponAccent', wp.accent);
 
     // Bind True 3D Volumetric Weapon Beam uniforms
-    const bm = s.beam;
     this.setInt(this.sdfProg, 'u_beamType', bm.type);
     this.setInt(this.sdfProg, 'u_beamAlt', bm.alt);
     this.setUniform(this.sdfProg, 'u_beamAge', bm.age);
@@ -2042,7 +2403,7 @@ export class SdfHaecceityRenderer {
     this.setUniform(this.sdfProg, 'u_beamStart', bm.start);
     this.setUniform(this.sdfProg, 'u_beamEnd', bm.end);
 
-    // Bind Fixed-Pool 3D SDF Enemies, Jump Pads, Shockwave & Sky Beacon uniforms
+    // Bind Fixed-Pool 3D SDF Enemies, Jump Pads, Shockwave, Sky Beacon & Portal Rift uniforms
     const ePosLoc = this.uLoc(this.sdfProg, 'u_entPosR');
     if (ePosLoc) gl.uniform4fv(ePosLoc, this.entPosR);
     const eMetaLoc = this.uLoc(this.sdfProg, 'u_entMeta');
@@ -2051,8 +2412,9 @@ export class SdfHaecceityRenderer {
     if (padLoc) gl.uniform4fv(padLoc, this.padPos);
     this.setUniform(this.sdfProg, 'u_shockwave', this.shockwaveVec);
     this.setUniform(this.sdfProg, 'u_beacon', this.beaconVec);
+    this.setUniform(this.sdfProg, 'u_portal', this.portalVec);
 
-    // Bind Spatial DAW uniforms (3D 16-Step Sequencer Arc + Automation Path Looper)
+    // Bind Spatial DAW uniforms (3D 16-Step Sequencer Arc + Automation Path Looper + 4 Placeable Sound Totems)
     this.setUniform(this.sdfProg, 'u_stepRingOrigin', this.stepRingOriginVec);
     this.setUniform(this.sdfProg, 'u_stepRingMeta', this.stepRingMetaVec);
     const shLoc = this.uLoc(this.sdfProg, 'u_stepHeights');
@@ -2060,6 +2422,23 @@ export class SdfHaecceityRenderer {
     this.setUniform(this.sdfProg, 'u_pathOrb', this.pathOrbVec);
     const pnLoc = this.uLoc(this.sdfProg, 'u_pathNodes');
     if (pnLoc) gl.uniform4fv(pnLoc, this.pathNodesArr);
+    const tmPosLoc = this.uLoc(this.sdfProg, 'u_totemPosType');
+    if (tmPosLoc) gl.uniform4fv(tmPosLoc, this.totemPosTypeArr);
+    const tmMetaLoc = this.uLoc(this.sdfProg, 'u_totemMeta');
+    if (tmMetaLoc) gl.uniform4fv(tmMetaLoc, this.totemMetaArr);
+
+    // Bind Dynamic Colored Point Lights & Atmosphere uniforms
+    this.setUniform(this.sdfProg, 'u_dynLight0', [l0Pos[0], l0Pos[1], l0Pos[2], l0Int]);
+    this.setUniform(this.sdfProg, 'u_dynLight0Col', l0Col);
+    this.setUniform(this.sdfProg, 'u_dynLight1', [l1Pos[0], l1Pos[1], l1Pos[2], l1Int]);
+    this.setUniform(this.sdfProg, 'u_dynLight1Col', l1Col);
+    this.setUniform(this.sdfProg, 'u_beatPhase', this.fxState.beatPhase);
+    this.setUniform(this.sdfProg, 'u_comboNorm', this.fxState.comboNorm);
+    this.setUniform(this.sdfProg, 'u_dashFx', this.fxState.dashFx);
+    this.setUniform(this.sdfProg, 'u_freezeFx', this.fxState.freezeFx);
+    this.setUniform(this.sdfProg, 'u_sonarAge', this.fxState.sonarAge);
+    this.setUniform(this.sdfProg, 'u_sonarOrigin', this.fxState.sonarOrigin);
+    this.setInt(this.sdfProg, 'u_qualityTier', qualityTier);
 
     this.setUniform(this.sdfProg, 'u_colBg', pal.a);
     this.setUniform(this.sdfProg, 'u_colMain', pal.b);

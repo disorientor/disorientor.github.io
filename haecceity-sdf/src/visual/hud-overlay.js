@@ -1,10 +1,11 @@
 /**
  * Minimal Zero-Text Geometric HUD Overlay for Haecceity // SDF
  *
- * Zero text, zero menus, zero labels on screen. Renders only:
+ * Strictly zero text, zero menus, zero labels on screen. Renders only:
  *  - Crisp 3D-anchored geometric weapon impact sparks & shockwaves
- *  - Subtle audio-erosion ripple ring
- *  - Minimal weapon-colored geometric crosshair + circular 6:NULL excision progress arc
+ *  - Subtle audio-erosion ripple ring & 3D Acoustic Sonar ray bounce nodes
+ *  - Minimal weapon-colored geometric crosshair with beat-sync crit pulse,
+ *    Combo Overclock pips, Dash charge ticks, and 6:NULL excision progress arc
  */
 
 import { computeCameraBasis } from '../sdf/sdf-vm.js';
@@ -36,15 +37,40 @@ export class SdfHudOverlay {
     this.cursor = { x: -100, y: -100, inside: false };
     this.hoverHit = null;
     this.writeRing = null;
+    this.sonarNodes = [];
+    this.sonarAge = 0;
     this.targetIntegrity = 1.0;
+
+    // Diegetic rhythmic & kinetic indicators (100% geometric, zero text)
+    this.beatPhase = 0;
+    this.onBeatNow = false;
+    this.critFlash = 0;
+    this.combo = 0;
+    this.dashCharges = 2;
+    this.cinemaMode = false;
 
     this.weapons = new FpsWeaponSystem();
   }
 
-  setState({ hoverHit, pointerLocked, targetIntegrity }) {
+  setState({ hoverHit, pointerLocked, targetIntegrity, beatPhase, onBeatNow, combo, dashCharges, cinemaMode }) {
     if (hoverHit !== undefined) this.hoverHit = hoverHit;
     if (typeof pointerLocked === 'boolean') this.pointerLocked = pointerLocked;
     if (typeof targetIntegrity === 'number') this.targetIntegrity = targetIntegrity;
+    if (typeof beatPhase === 'number') this.beatPhase = beatPhase;
+    if (typeof onBeatNow === 'boolean') this.onBeatNow = onBeatNow;
+    if (typeof combo === 'number') this.combo = combo;
+    if (typeof dashCharges === 'number') this.dashCharges = dashCharges;
+    if (typeof cinemaMode === 'boolean') this.cinemaMode = cinemaMode;
+  }
+
+  triggerCritFlash() {
+    this.critFlash = 1.0;
+  }
+
+  triggerSonarNodes(rays) {
+    if (!Array.isArray(rays)) return;
+    this.sonarNodes = rays.filter((r) => r.hit && Array.isArray(r.pos)).map((r) => [...r.pos]);
+    this.sonarAge = 0.01;
   }
 
   setCursor(x, y, inside) {
@@ -60,12 +86,20 @@ export class SdfHudOverlay {
 
   stepWeaponsAndGetUniforms(cam, tape, dt, motion) {
     this.weapons.update(dt, motion);
+    this.critFlash = Math.max(0, this.critFlash - dt * 4.5);
+    if (this.sonarAge > 0) {
+      this.sonarAge += dt * 0.85;
+      if (this.sonarAge >= 1.0) {
+        this.sonarAge = 0;
+        this.sonarNodes = [];
+      }
+    }
     const basis = computeCameraBasis(cam);
     const hoverInst = this.hoverHit?.hit ? this.hoverHit.inst : -1;
     const hoveredByte = (hoverInst >= 0 && tape) ? tape[hoverInst * 4 + 1] : 128;
     const vw = Math.max(320, this.canvas.clientWidth || window.innerWidth);
     const vh = Math.max(200, this.canvas.clientHeight || window.innerHeight);
-    return this.weapons.getShaderUniforms(basis, cam.mode === 'fps', {
+    return this.weapons.getShaderUniforms(basis, cam.mode === 'fps' && !this.cinemaMode, {
       hoveredByte,
       targetIntegrity: this.targetIntegrity,
       aspect: vw / vh,
@@ -113,8 +147,27 @@ export class SdfHudOverlay {
       }
     }
 
-    // 3. Minimal geometric weapon-colored reticle + circular 6:NULL excision progress arc
-    if (isFps) {
+    // 2b. 3D Acoustic Sonar Ray Bounce Nodes (when Sonar Ping [I] is active)
+    if (this.sonarAge > 0 && this.sonarNodes.length > 0) {
+      const alpha = (1.0 - this.sonarAge) * 0.85;
+      ctx.strokeStyle = `rgba(82, 250, 214, ${alpha})`;
+      ctx.lineWidth = 1.4;
+      for (const pos of this.sonarNodes) {
+        const p = proj(pos);
+        if (!p) continue;
+        const r = 4 + this.sonarAge * 14;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y - r);
+        ctx.lineTo(p.x + r, p.y);
+        ctx.lineTo(p.x, p.y + r);
+        ctx.lineTo(p.x - r, p.y);
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+
+    // 3. Minimal geometric weapon-colored reticle + beat window + combo pips + dash ticks
+    if (isFps && !this.cinemaMode) {
       const mx = vw * 0.5;
       const my = vh * 0.5;
       const locked = this.hoverHit && this.hoverHit.hit && this.hoverHit.inst >= 0;
@@ -130,6 +183,57 @@ export class SdfHudOverlay {
       ctx.stroke();
       ctx.fillStyle = wDef.accent;
       ctx.fillRect(mx - 1, my - 1, 2, 2);
+
+      // Subtle beat-sync converging geometric pulse (shows exact On-Beat Crit window!)
+      const beatDist = 1.0 - (this.beatPhase % 1);
+      const pulseR = 9 + beatDist * 11;
+      ctx.strokeStyle = this.onBeatNow
+        ? 'rgba(236, 229, 53, 0.55)'
+        : 'rgba(58, 216, 232, 0.16)';
+      ctx.lineWidth = this.onBeatNow ? 1.5 : 1.0;
+      ctx.beginPath();
+      ctx.arc(mx, my, pulseR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Golden On-Beat Harmonic Crit diamond flash
+      if (this.critFlash > 0.02) {
+        const cr = 12 + (1 - this.critFlash) * 18;
+        ctx.strokeStyle = `rgba(255, 236, 82, ${this.critFlash * 0.92})`;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - cr);
+        ctx.lineTo(mx + cr, my);
+        ctx.lineTo(mx, my + cr);
+        ctx.lineTo(mx - cr, my);
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      // Dash Charge micro-ticks (2 crisp bars flanking reticle)
+      for (let d = 0; d < 2; d++) {
+        const dx = d === 0 ? -18 : 18;
+        const ready = this.dashCharges > d;
+        ctx.fillStyle = ready ? 'rgba(58, 216, 232, 0.72)' : 'rgba(228, 238, 235, 0.14)';
+        ctx.fillRect(mx + dx - 1, my - 4, 2, 8);
+      }
+
+      // Combo Overclock geometric diamond pips under crosshair (zero text!)
+      if (this.combo > 0) {
+        const pips = Math.min(12, this.combo);
+        const span = (pips - 1) * 7;
+        for (let k = 0; k < pips; k++) {
+          const px = mx - span * 0.5 + k * 7;
+          const py = my + 24;
+          ctx.fillStyle = this.combo >= 8 ? '#ff487c' : (this.combo >= 4 ? '#ece535' : '#3ad8e8');
+          ctx.beginPath();
+          ctx.moveTo(px, py - 2.6);
+          ctx.lineTo(px + 2.6, py);
+          ctx.lineTo(px, py + 2.6);
+          ctx.lineTo(px - 2.6, py);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
 
       if (locked && this.targetIntegrity < 0.99) {
         const intg = Math.max(0, Math.min(1, this.targetIntegrity));
