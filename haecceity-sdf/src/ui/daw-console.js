@@ -95,17 +95,38 @@ export class DawConsoleUI {
     this.statusLbl.className = 'daw-status-lbl';
     this.statusLbl.textContent = 'READY';
 
-    this.lockTrackBtn = this.makeBtn('LOCK:OFF', () => {
+    this.lockTrackBtn = this.makeBtn('TRACK:FREE', () => {
       this.cb.onToggleCompositionLock?.();
     });
+    this.lockTrackBtn.title = 'Lock current sound & groove while moving across sectors';
     this.qualBtn = this.makeBtn('GFX:AUTO', () => this.cb.onCycleQuality?.());
     this.shareBtn = this.makeBtn('SHARE URL', () => {
       const ok = this.cb.onCopyShareUrl?.();
       this.flashStatus(ok ? 'PATCH URL COPIED' : 'URL UPDATED');
     });
+
+    const socials = document.createElement('div');
+    socials.className = 'daw-socials';
+    socials.setAttribute('aria-label', 'Disorientor social links');
+    for (const [label, href, title] of [
+      ['X', 'https://x.com/disorientor', 'X (@disorientor)'],
+      ['TT', 'https://www.tiktok.com/@disorientor', 'TikTok (@disorientor)'],
+      ['YT', 'https://www.youtube.com/@disorientor_environments', 'YouTube (@disorientor_environments)'],
+      ['BC', 'https://disorientor.bandcamp.com', 'Bandcamp (disorientor)'],
+    ]) {
+      const a = document.createElement('a');
+      a.className = 'daw-social-link';
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = label;
+      a.title = title;
+      socials.appendChild(a);
+    }
+
     this.closeBtn = this.makeBtn('CLOSE [TAB]', () => this.setOpen(false));
 
-    headBar.append(this.statusLbl, this.lockTrackBtn, this.qualBtn, this.shareBtn, this.closeBtn);
+    headBar.append(this.statusLbl, socials, this.lockTrackBtn, this.qualBtn, this.shareBtn, this.closeBtn);
     panel.appendChild(headBar);
 
     // =========================================================================
@@ -118,12 +139,19 @@ export class DawConsoleUI {
     topBar.className = 'daw-bar';
     this.playBtn = this.makeBtn('PLAY', () => this.cb.onTogglePlay?.());
     this.bpmLockBtn = this.makeBtn('BPM:FREE', () => this.cb.onToggleBpmLock?.());
+    this.bpmLockBtn.title = 'Pin or unpin BPM across sectors';
     this.bpmDownBtn = this.makeBtn('-', () => this.cb.onNudgeBpm?.(-4));
     this.bpmUpBtn = this.makeBtn('+', () => this.cb.onNudgeBpm?.(4));
     this.tapBtn = this.makeBtn('TAP', () => this.cb.onTapTempo?.());
     this.breakBtn = this.makeBtn('BRK:AUTO', () => this.cb.onCycleBreak?.());
     this.kitBtn = this.makeBtn('KIT:AUTO', () => this.cb.onCycleKit?.());
-    this.recBtn = this.makeBtn('REC WAV [V]', () => this.cb.onToggleRec?.(), 'daw-btn-rec');
+    this.recBtn = this.makeBtn('', () => this.cb.onToggleRec?.(), 'daw-btn-rec');
+    this.recDotEl = document.createElement('span');
+    this.recDotEl.className = 'rec-dot';
+    this.recDotEl.setAttribute('aria-hidden', 'true');
+    this.recLblEl = document.createElement('span');
+    this.recLblEl.textContent = 'REC WAV [V]';
+    this.recBtn.append(this.recDotEl, this.recLblEl);
     this.stemsRecBtn = this.makeBtn('MODE:MIX', () => this.cb.onToggleRecStems?.());
     this.saveSetBtn = this.makeBtn('SAVE SET', () => {
       this.cb.onSaveSet?.();
@@ -820,14 +848,14 @@ export class DawConsoleUI {
     } = state;
 
     this.qualBtn.textContent = `GFX:${String(qualityMode || 'auto').toUpperCase()}`;
-    this.lockTrackBtn.textContent = daw.compositionLock ? 'LOCK:ON' : 'LOCK:OFF';
+    this.lockTrackBtn.textContent = daw.compositionLock ? 'TRACK:LOCK' : 'TRACK:FREE';
     this.lockTrackBtn.classList.toggle('is-warn', !!daw.compositionLock);
 
     if (this.activeTab === 'studio') {
       this.playBtn.textContent = playing ? 'STOP' : 'PLAY';
       this.playBtn.classList.toggle('is-on', !!playing);
 
-      this.bpmLockBtn.textContent = daw.bpmLock !== null ? `LOCK:${daw.bpmLock}` : `BPM:${daw.currentBpm}`;
+      this.bpmLockBtn.textContent = daw.bpmLock !== null ? `BPM:${daw.bpmLock} [PIN]` : `BPM:${daw.currentBpm}`;
       this.bpmLockBtn.classList.toggle('is-on', daw.bpmLock !== null);
 
       const bLabel = breakCycleIdx >= 0 ? HAECCEITY_BREAKS[breakCycleIdx]?.name : (breakName || 'AUTO');
@@ -836,7 +864,13 @@ export class DawConsoleUI {
       const kName = (DRUM_KIT_NAMES[kitIndex] || `KIT ${kitIndex}`).replace(/^\d+\s+/, '');
       this.kitBtn.textContent = `KIT:${kName.slice(0, 10)}`;
 
-      this.recBtn.textContent = recording ? `REC ${recSec.toFixed(1)}s` : 'REC WAV [V]';
+      if (recording) {
+        const mins = Math.floor(recSec / 60);
+        const secs = (recSec % 60).toFixed(1).padStart(4, '0');
+        this.recLblEl.textContent = `REC ${String(mins).padStart(2, '0')}:${secs} [V]`;
+      } else {
+        this.recLblEl.textContent = 'REC WAV [V]';
+      }
       this.recBtn.classList.toggle('is-rec', !!recording);
       this.stemsRecBtn.textContent = recStems ? 'MODE:STEMS' : 'MODE:MIX';
       this.stemsRecBtn.classList.toggle('is-on', !!recStems);
@@ -885,6 +919,7 @@ export class DawConsoleUI {
       }
 
       this.nodesVisBtn.classList.toggle('is-on', !!daw.showSoundNodes);
+      this.stepRingBtn.textContent = daw.stepRing.active ? 'STEP RING:ON [O]' : 'STEP RING [O]';
       this.stepRingBtn.classList.toggle('is-on', daw.stepRing.active);
       const pm = daw.pathLooper.mode;
       this.pathBtn.textContent = pm === 'recording' ? 'PATH:REC' : (pm === 'playing' ? 'PATH:LOOP' : 'PATH [T]');

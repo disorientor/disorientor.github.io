@@ -59,6 +59,7 @@ export function encodeWavStereo(leftChunks, rightChunks, sampleRate = 48000) {
 export class WavRecorder {
   constructor() {
     this.recording = false;
+    this.startedAtMs = 0;
     this.sampleRate = 48000;
     this.leftChunks = [];
     this.rightChunks = [];
@@ -78,6 +79,7 @@ export class WavRecorder {
     this.wetLeftChunks = [];
     this.wetRightChunks = [];
     this.totalFrames = 0;
+    this.startedAtMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     this.recording = true;
   }
 
@@ -97,11 +99,19 @@ export class WavRecorder {
   }
 
   getDurationSec() {
-    return this.totalFrames / Math.max(1, this.sampleRate);
+    if (this.totalFrames > 0) {
+      return this.totalFrames / Math.max(1, this.sampleRate);
+    }
+    if (this.recording && this.startedAtMs > 0) {
+      const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      return Math.max(0, (now - this.startedAtMs) / 1000);
+    }
+    return 0;
   }
 
   stopAndEncode() {
     this.recording = false;
+    this.startedAtMs = 0;
     if (this.totalFrames === 0) return null;
     const bytes = encodeWavStereo(this.leftChunks, this.rightChunks, this.sampleRate);
     this.clearBuffers();
@@ -110,6 +120,7 @@ export class WavRecorder {
 
   stopAndEncodeStems() {
     this.recording = false;
+    this.startedAtMs = 0;
     if (this.totalFrames === 0) return null;
     const master = encodeWavStereo(this.leftChunks, this.rightChunks, this.sampleRate);
     const dry = this.dryLeftChunks.length ? encodeWavStereo(this.dryLeftChunks, this.dryRightChunks, this.sampleRate) : null;

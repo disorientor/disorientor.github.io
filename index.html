@@ -4,6 +4,34 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>disorientor environments</title>
+  <meta name="description" content="Experimental audiovisual environments, WebGL2 raymarched instruments, and procedural sound engines by disorientor — including haecceity // sdf and haecceity DAW.">
+  <meta name="theme-color" content="#000000">
+  <link rel="canonical" href="https://disorientor.dev/">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="icon" type="image/png" sizes="64x64" href="favicon.png">
+  <link rel="apple-touch-icon" href="favicon.png">
+
+  <!-- OpenGraph / Discord / iMessage -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="disorientor environments">
+  <meta property="og:url" content="https://disorientor.dev/">
+  <meta property="og:title" content="disorientor environments">
+  <meta property="og:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW) and haecceity DAW.">
+  <meta property="og:image" content="https://disorientor.dev/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="disorientor environments — phosphor cyan wireframe emblem in CRT bloom">
+
+  <!-- Twitter / X Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:site" content="@disorientor">
+  <meta name="twitter:creator" content="@disorientor">
+  <meta name="twitter:title" content="disorientor environments">
+  <meta name="twitter:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW) and haecceity DAW.">
+  <meta name="twitter:image" content="https://disorientor.dev/og-image.png">
 
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
@@ -89,9 +117,25 @@
 
     .menu-trigger {
       position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
       letter-spacing: 0.18em;
       transition: color 0.3s ease, text-shadow 0.3s ease;
       cursor: crosshair;
+    }
+
+    .menu-cue {
+      font-size: 0.72em;
+      color: var(--phosphor-cyan);
+      opacity: 0.85;
+      transition: transform 0.25s ease, opacity 0.25s ease;
+    }
+
+    .menu-container.open .menu-cue,
+    .menu-container:hover .menu-cue {
+      transform: rotate(180deg);
+      opacity: 1;
     }
 
     .menu-trigger:hover {
@@ -112,9 +156,63 @@
     .menu-container:hover .dropdown-menu,
     .menu-container:focus-within .dropdown-menu,
     .menu-container.open .dropdown-menu {
-      max-height: 360px;
+      max-height: 420px;
       opacity: 1;
       transform: translateY(0);
+    }
+
+    .intro-skip-hint {
+      position: fixed;
+      left: 50%;
+      bottom: 1.5rem;
+      transform: translateX(-50%);
+      z-index: 35;
+      font-size: 0.68rem;
+      letter-spacing: 0.18em;
+      color: rgba(230, 230, 230, 0.58);
+      text-transform: uppercase;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+
+    .intro-skip-hint.is-hidden {
+      opacity: 0;
+    }
+
+    .social-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 1.15rem;
+      transition: opacity 0.35s ease;
+    }
+
+    .social-bar.intro-hidden {
+      visibility: hidden;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .social-link {
+      font-size: 0.7rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: rgba(230, 230, 230, 0.62);
+      text-decoration: none;
+      border-bottom: 1px solid transparent;
+      padding-bottom: 2px;
+      transition: color 0.2s ease, border-color 0.2s ease, text-shadow 0.2s ease;
+    }
+
+    .social-link:hover {
+      color: var(--phosphor-cyan);
+      border-bottom-color: var(--phosphor-cyan);
+      text-shadow: 0 0 10px rgba(77, 242, 255, 0.65);
+    }
+
+    .social-sep {
+      color: rgba(255, 255, 255, 0.2);
+      font-size: 0.65rem;
     }
 
     .menu-item {
@@ -294,32 +392,43 @@
     <main class="my-auto pointer-active">
       <div class="menu-container inline-block intro-hidden">
         <h1 id="brand-title" class="menu-trigger text-lg sm:text-xl md:text-2xl font-light tracking-widest uppercase cursor-pointer" tabindex="0">
-          disorientor environments
+          <span id="brand-title-text">disorientor environments</span><span class="menu-cue" aria-hidden="true">▼</span>
         </h1>
 
         <div class="dropdown-menu flex flex-col gap-1.5 mt-4 ml-1">
-          <div class="menu-group" data-group="engine">
-            <div class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="engine" data-hover-label="haecceity" data-action="engine" tabindex="0" role="button" aria-expanded="false">
-              <span class="text-neutral-600 mr-2">[01]</span><span class="item-text">engine</span>
+          <div class="menu-group open" data-group="engine">
+            <div class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="engine" data-hover-label="haecceity" data-action="engine" tabindex="0" role="button" aria-expanded="true">
+              <span class="text-neutral-600 mr-2">[01]</span><span class="item-text">haecceity</span>
             </div>
             <div class="submenu flex flex-col gap-1.5 ml-6 pt-1.5">
               <a href="haecceity/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="DAW" data-action="haecceity-daw">
                 <span class="text-neutral-600 mr-2">[01.1]</span><span class="item-text">DAW</span>
               </a>
-              <a href="haecceity-sdf/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="SDF" data-action="haecceity-sdf">
-                <span class="text-neutral-600 mr-2">[01.2]</span><span class="item-text">SDF</span>
+              <a href="haecceity-sdf/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="SDF // 3D DAW" data-action="haecceity-sdf">
+                <span class="text-neutral-600 mr-2">[01.2]</span><span class="item-text">SDF // 3D DAW</span>
               </a>
             </div>
           </div>
-          <a href="https://disorientor.bandcamp.com" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="output" data-hover-label="bandcamp" data-action="output">
+          <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="output" data-hover-label="bandcamp" data-action="output">
             <span class="text-neutral-600 mr-2">[02]</span><span class="item-text">output</span>
           </a>
         </div>
       </div>
     </main>
 
-    <div></div>
+    <!-- BOTTOM SOCIAL BAR -->
+    <footer class="social-bar pointer-active intro-hidden" id="social-bar" aria-label="Social links">
+      <a href="https://x.com/disorientor" target="_blank" rel="noopener noreferrer" class="social-link">X / @disorientor</a>
+      <span class="social-sep" aria-hidden="true">·</span>
+      <a href="https://www.tiktok.com/@disorientor" target="_blank" rel="noopener noreferrer" class="social-link">TikTok</a>
+      <span class="social-sep" aria-hidden="true">·</span>
+      <a href="https://www.youtube.com/@disorientor_environments" target="_blank" rel="noopener noreferrer" class="social-link">YouTube</a>
+      <span class="social-sep" aria-hidden="true">·</span>
+      <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="social-link">Bandcamp</a>
+    </footer>
   </div>
+
+  <div id="intro-skip-hint" class="intro-skip-hint" aria-hidden="true">click or press any key to skip</div>
 
   <!-- Vertex Quad -->
   <script id="vertex-quad" type="x-shader/x-vertex">
@@ -1070,27 +1179,25 @@
     const VHOLD_CURVATURE = 0.53;
     const VHOLD_ANIMATION_SPEED = 3.00;
 
-    // Intro timeline (seconds, all linear):
-    //   master intensity climbs 0 -> 3 at 3/sec
-    //   at 0.5s beam collapse rises 0 -> 0.5 over 0.2s
-    //   once collapse is up (0.7s), the blue beam line holds for 1.0s
-    //   then intensity falls from where it is to 0 over 0.5s
-    const INTRO_RISE_RATE = 3.0;          // 0 -> 3 over 1s
-    const COLLAPSE_START = 0.5;
-    const COLLAPSE_DURATION = 0.2;
+    // Intro timeline (~1.0s V-Hold + ~0.45s title reveal = ~1.45s total, click/keypress skips immediately):
+    const INTRO_RISE_RATE = 4.2;
+    const COLLAPSE_START = 0.25;
+    const COLLAPSE_DURATION = 0.15;
     const COLLAPSE_TARGET = 0.5;
     const HOLD_START = COLLAPSE_START + COLLAPSE_DURATION;
-    const HOLD_DURATION = 1.0;
+    const HOLD_DURATION = 0.30;
     const FALL_START = HOLD_START + HOLD_DURATION;
-    const FALL_DURATION = 0.5;
+    const FALL_DURATION = 0.30;
     const FALL_FROM = INTRO_RISE_RATE * HOLD_START;
     const INTRO_END = FALL_START + FALL_DURATION;
 
-    let introStarted = false;         // page holds at the intro start settings until the first click
+    let introStarted = true;          // auto-plays immediately on load (no blank wait screen)
+    let introStartMs = null;          // wall-clock start so slow GPUs never stretch intro past ~1.4s
     let introTime = 0.0;
     let vholdIntensity = 0.0;
     let beamCollapse = 0.0;
     let vholdLocked = false;
+    let introFullyDone = false;
 
     function introIntensity(t) {
       if (t < HOLD_START) return INTRO_RISE_RATE * t;
@@ -1116,12 +1223,13 @@
     let uiLayer, uiGhost;
 
     // Title fade-in after the intro: mosh shader intensity ramps down while the title fades up
-    const TITLE_FADE_DURATION = 1.2;
+    const TITLE_FADE_DURATION = 0.45;
     const TITLE_MOSH_START = 1.5;     // starting u_intensity, ramps linearly to 0
     const TITLE_MOSH_BLOCK = 12.0;
-    const TITLE_DOM_HANDOFF = 0.75;   // last 25% crossfades from the WebGL copy to the real text
-    const TITLE_NOISE_DELAY = 0.5;    // white noise fires this long after the fade starts
+    const TITLE_DOM_HANDOFF = 0.70;   // last 30% crossfades from the WebGL copy to the real text
+    const TITLE_NOISE_DELAY = 0.15;   // white noise fires this long after the fade starts
     let matTitleMosh, titleTexture = null;
+    let titleFadeStartMs = null;
     let titleFadeTime = -1;           // < 0 = not running
 
     function initWebGL() {
@@ -1365,7 +1473,7 @@
 
     // Draw the title onto a full-screen canvas exactly where the DOM text sits
     function buildTitleTexture() {
-      const title = document.getElementById('brand-title');
+      const title = document.getElementById('brand-title-text') || document.getElementById('brand-title');
       const dpr = renderer.getPixelRatio();
       const w = window.innerWidth;
       const h = window.innerHeight;
@@ -1394,15 +1502,60 @@
       titleTexture.magFilter = THREE.LinearFilter;
     }
 
+    function revealInteractiveUi() {
+      introFullyDone = true;
+      const menu = document.querySelector('#ui-layer .menu-container');
+      const socialBar = document.getElementById('social-bar');
+      const skipHint = document.getElementById('intro-skip-hint');
+      if (menu) {
+        menu.classList.remove('intro-hidden');
+        menu.classList.add('open');
+        menu.style.opacity = '';
+      }
+      if (socialBar) {
+        socialBar.classList.remove('intro-hidden');
+      }
+      if (skipHint) {
+        skipHint.classList.add('is-hidden');
+      }
+    }
+
+    function skipIntro() {
+      if (introFullyDone) return;
+      vholdLocked = true;
+      introTime = INTRO_END;
+      vholdIntensity = 0.0;
+      beamCollapse = 0.0;
+      titleFadeTime = -1;
+      if (matVHoldRoll) {
+        matVHoldRoll.uniforms.u_vbi_visible.value = 0.0;
+        matVHoldRoll.uniforms.u_intensity.value = 0.0;
+        matVHoldRoll.uniforms.u_beam_collapse.value = 0.0;
+      }
+      if (matTitleMosh) {
+        matTitleMosh.uniforms.u_opacity.value = 0.0;
+      }
+      if (titleTexture) {
+        titleTexture.dispose();
+        titleTexture = null;
+      }
+      if (emblemGroup) emblemGroup.visible = true;
+      endPageRoll();
+      revealInteractiveUi();
+    }
+
     function startTitleFade() {
       buildTitleTexture();
+      titleFadeStartMs = performance.now();
       titleFadeTime = 0;
       soundEngine.playNoiseSwell(TITLE_FADE_DURATION, TITLE_NOISE_DELAY);
     }
 
     function updateTitleFade(delta) {
       if (titleFadeTime < 0) return;
-      titleFadeTime += Math.min(delta, 0.05);
+      titleFadeTime = titleFadeStartMs !== null
+        ? (performance.now() - titleFadeStartMs) / 1000
+        : (titleFadeTime + Math.min(delta, 0.1));
       const p = Math.min(1.0, titleFadeTime / TITLE_FADE_DURATION);
       const menu = document.querySelector('#ui-layer .menu-container');
       const handoff = Math.max(0.0, (p - TITLE_DOM_HANDOFF) / (1.0 - TITLE_DOM_HANDOFF));
@@ -1419,7 +1572,7 @@
 
       if (p >= 1.0) {
         titleFadeTime = -1;
-        menu.style.opacity = '';
+        revealInteractiveUi();
         if (titleTexture) {
           titleTexture.dispose();
           titleTexture = null;
@@ -1458,10 +1611,11 @@
         emblemGroup.position.y = -(mouse.y - 0.5) * 0.4;
       }
 
-      // 2. V-Hold intro timeline (delta clamped so a slow first frame can't skip it)
+      // 2. V-Hold intro timeline (wall-clock anchored so slow GPUs never stretch the ~1.4s intro)
       const vholdTime = time * VHOLD_ANIMATION_SPEED;
       if (!vholdLocked && introStarted) {
-        introTime += Math.min(delta, 0.05);
+        if (introStartMs === null) introStartMs = performance.now();
+        introTime = (performance.now() - introStartMs) / 1000;
         vholdIntensity = introIntensity(introTime);
         beamCollapse = introCollapse(introTime);
 
@@ -1637,8 +1791,19 @@
 
       soundEngine.autoStart();
 
-      // Hold at the intro start settings until the first click/tap anywhere
-      window.addEventListener('pointerdown', () => { introStarted = true; }, { once: true });
+      // Click, tap, or any keypress immediately skips the ~1.4s intro straight to the menu & emblem
+      const onSkipGesture = (e) => {
+        if (introFullyDone) return;
+        if (e.target && e.target.closest && e.target.closest('#sound-toggle, .vol-panel')) return;
+        skipIntro();
+        soundEngine.playRelayClick(true);
+      };
+      window.addEventListener('pointerdown', onSkipGesture);
+      window.addEventListener('keydown', onSkipGesture);
+
+      document.querySelectorAll('#social-bar .social-link').forEach((link) => {
+        link.addEventListener('mouseenter', () => soundEngine.playRelayClick(false, 0.4));
+      });
       soundBtn.style.borderColor = "var(--phosphor-cyan)";
       soundBtn.style.color = "#ffffff";
 

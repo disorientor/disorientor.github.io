@@ -3,15 +3,130 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>haecceity // sdf</title>
+  <title>haecceity // sdf — 3D Raymarched Audio Instrument &amp; Spatial DAW</title>
+  <meta name="description" content="Explore a real-time WebGL2 raymarched 3D world that IS a 6-channel spatial DAW. Shoot SDF architecture, summon a 3D 16-step sequencer ring, and record lossless WAV live in your browser." />
+  <meta name="theme-color" content="#04070b" />
+  <link rel="canonical" href="https://disorientor.dev/haecceity-sdf/" />
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png" />
+  <link rel="apple-touch-icon" href="./favicon.png" />
+
+  <!-- OpenGraph / Discord / iMessage -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="disorientor environments" />
+  <meta property="og:url" content="https://disorientor.dev/haecceity-sdf/" />
+  <meta property="og:title" content="haecceity // sdf — 3D Raymarched Audio Instrument &amp; Spatial DAW" />
+  <meta property="og:description" content="Walk inside a raymarched 3D sound engine. Shoot SDF architecture, spawn a 3D 16-Step Sequencer Ring [O], open a 6-channel DAW [TAB], and record lossless WAV in your browser." />
+  <meta property="og:image" content="https://disorientor.dev/haecceity-sdf/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="haecceity // sdf — 3D raymarched acoustic chamber with illuminated 16-step 3D Step Ring sequencer" />
+
+  <!-- Twitter / X Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:site" content="@disorientor" />
+  <meta name="twitter:creator" content="@disorientor" />
+  <meta name="twitter:title" content="haecceity // sdf — 3D Raymarched Audio Instrument &amp; Spatial DAW" />
+  <meta name="twitter:description" content="Real-time WebGL2 raymarched world + 6-channel spatial DAW &amp; 3D Step Ring sequencer in the browser." />
+  <meta name="twitter:image" content="https://disorientor.dev/haecceity-sdf/og-image.png" />
+
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <canvas id="gl-canvas" aria-hidden="true"></canvas>
   <canvas id="hud-canvas"></canvas>
 
-  <!-- Minimal top-right Haecceity reroll trigger (matches haecceity web; same action as pressing R) -->
-  <button type="button" id="haecceity-btn" class="haecceity-btn" title="Rerandomise [R]">haecceity//sdf</button>
+  <!-- Floating live WAV recording badge (visible anytime REC [V] is active, even with DAW closed) -->
+  <button type="button" id="rec-hud-badge" class="rec-hud-badge" title="Recording WAV — click or press [V] to stop &amp; download" aria-live="polite">
+    <span class="rec-dot" aria-hidden="true"></span>
+    <span id="rec-hud-time">REC 00:00.0</span>
+    <span class="rec-hud-key">[V]</span>
+  </button>
+
+  <!-- Subtle status toast for instant feedback (Step Ring, REC, Reroll, etc.) -->
+  <div id="hud-toast" class="hud-toast" role="status" aria-live="polite"></div>
+
+  <!-- Top-right HUD: separated brand home link, [TAB] DAW, [R] RANDOM (safe from accidental nuke), and [?] controls -->
+  <nav class="hud-top-right" aria-label="Quick navigation and controls">
+    <a id="haecceity-brand" class="hud-brand-link" href="../" title="Back to disorientor.dev">haecceity//sdf</a>
+    <button type="button" id="daw-toggle-btn" class="hud-pill-btn" title="Open 6-Channel DAW &amp; Sequencer [TAB]">[TAB] DAW</button>
+    <button type="button" id="haecceity-btn" class="hud-pill-btn hud-pill-warn" title="Rerandomise world &amp; patch [R]">[R] RANDOM</button>
+    <button type="button" id="help-toggle-btn" class="hud-pill-btn hud-pill-help" title="Controls &amp; Shortcuts [?]" aria-expanded="false">?</button>
+  </nav>
+
+  <!-- 1-click Entry & Controls Overlay (shown on first load; 1 click unlocks audio & enters) -->
+  <div id="entry-overlay" class="entry-overlay is-visible" role="dialog" aria-modal="true" aria-labelledby="entry-title">
+    <div class="entry-card">
+      <div class="entry-kicker">DISORIENTOR ENVIRONMENTS</div>
+      <h1 id="entry-title" class="entry-title">haecceity // sdf</h1>
+      <p class="entry-sub">3D RAYMARCHED INSTRUMENT &amp; SPATIAL 6-CHANNEL DAW</p>
+
+      <button type="button" id="entry-start-btn" class="entry-cta">
+        <span class="entry-cta-dot" aria-hidden="true"></span>
+        CLICK TO ENTER &amp; START AUDIO
+      </button>
+
+      <div class="entry-controls-grid" aria-label="Controls overview">
+        <div class="entry-ctrl-item"><kbd>WASD</kbd><span>Move · <kbd>SPACE</kbd> Jump · <kbd>X</kbd> Dash</span></div>
+        <div class="entry-ctrl-item"><kbd>MOUSE</kbd><span>Drag / <kbd>L</kbd> Look · <kbd>LMB/RMB</kbd> Fire</span></div>
+        <div class="entry-ctrl-item"><kbd>1–6</kbd><span>Switch Weapons (Morph · Carve · Stretch · Warp · XOR · Null)</span></div>
+        <div class="entry-ctrl-item"><kbd>TAB</kbd><span>Open Full 6-Channel DAW, Sequencer &amp; Inspector</span></div>
+        <div class="entry-ctrl-item"><kbd>O</kbd><span>Spawn / Hide 3D Step Ring (shoot pillars to edit beat)</span></div>
+        <div class="entry-ctrl-item"><kbd>V</kbd><span>Record WAV · <kbd>R</kbd> Random Patch · <kbd>Z</kbd> Undo · <kbd>?</kbd> Help</span></div>
+      </div>
+
+      <div class="entry-footer">
+        <a href="../" class="entry-foot-link">disorientor.dev</a>
+        <span class="entry-foot-sep">·</span>
+        <a href="https://x.com/disorientor" target="_blank" rel="noopener noreferrer" class="entry-foot-link">X</a>
+        <a href="https://www.tiktok.com/@disorientor" target="_blank" rel="noopener noreferrer" class="entry-foot-link">TIKTOK</a>
+        <a href="https://www.youtube.com/@disorientor_environments" target="_blank" rel="noopener noreferrer" class="entry-foot-link">YOUTUBE</a>
+        <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="entry-foot-link">BANDCAMP</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toggleable [?] Controls Cheat-Sheet Modal -->
+  <div id="controls-modal" class="controls-modal" role="dialog" aria-modal="false" aria-labelledby="controls-modal-title" aria-hidden="true">
+    <div class="controls-card">
+      <div class="controls-head">
+        <span id="controls-modal-title" class="controls-title">CONTROLS // HAECCEITY SDF</span>
+        <button type="button" id="controls-close-btn" class="daw-btn daw-mini">CLOSE [? / ESC]</button>
+      </div>
+      <div class="controls-sections">
+        <div class="controls-sec">
+          <div class="controls-sec-title">MOVEMENT &amp; WEAPONS</div>
+          <div class="controls-row"><kbd>W A S D / ARROWS</kbd><span>Walk · <kbd>SHIFT</kbd> Sprint · <kbd>SPACE</kbd> Jump / Double-Jump</span></div>
+          <div class="controls-row"><kbd>X / C</kbd><span>Kinetic Dash / Air Ground-Slam</span></div>
+          <div class="controls-row"><kbd>DRAG / L</kbd><span>Look Around / Toggle FPS Pointer Lock</span></div>
+          <div class="controls-row"><kbd>LMB / RMB / WHEEL</kbd><span>Fire / Alt-Fire / Scrub Surface or Sound Node</span></div>
+          <div class="controls-row"><kbd>1 – 6</kbd><span>Morph · Carve · Stretch · Warp · XOR · Null</span></div>
+          <div class="controls-row"><kbd>F</kbd><span>Toggle FPS / Orbit Camera · <kbd>H</kbd> Cinema Autopilot</span></div>
+        </div>
+        <div class="controls-sec">
+          <div class="controls-sec-title">SPATIAL DAW &amp; LIVE PERFORMANCE</div>
+          <div class="controls-row"><kbd>TAB</kbd><span>Toggle 6-Channel DAW, 9-Lane Sequencer &amp; VM Live-Coder</span></div>
+          <div class="controls-row"><kbd>ENTER</kbd><span>Inspect Hovered 3D Sound Node</span></div>
+          <div class="controls-row"><kbd>O</kbd><span>Toggle 3D 16-Step Sequencer Ring (shoot pillars!)</span></div>
+          <div class="controls-row"><kbd>T / Y / I</kbd><span>3D Path Looper / Drop Sound Totem / Sonar Ping</span></div>
+          <div class="controls-row"><kbd>7 / 8 / 9 / 0</kbd><span>Tape Stop / Beat Repeat / Freeze / DJ Filter</span></div>
+          <div class="controls-row"><kbd>V / P / R / Z</kbd><span>Record WAV / Play-Pause / Randomize World / Undo</span></div>
+        </div>
+      </div>
+      <div class="controls-footer">
+        <a href="../" class="entry-foot-link">← disorientor.dev</a>
+        <div class="controls-socials">
+          <a href="https://x.com/disorientor" target="_blank" rel="noopener noreferrer" class="entry-foot-link">X (@disorientor)</a>
+          <a href="https://www.tiktok.com/@disorientor" target="_blank" rel="noopener noreferrer" class="entry-foot-link">TIKTOK</a>
+          <a href="https://www.youtube.com/@disorientor_environments" target="_blank" rel="noopener noreferrer" class="entry-foot-link">YOUTUBE</a>
+          <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="entry-foot-link">BANDCAMP</a>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Minimal bottom-left 2-word weapon explanation + hovered 3D sound source prompt -->
   <div id="weapon-hud-bl" class="weapon-hud-bl" aria-live="polite">

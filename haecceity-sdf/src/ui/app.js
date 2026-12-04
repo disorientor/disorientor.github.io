@@ -153,6 +153,11 @@ class HaecceitySdfApp {
     this.daw = new DawEngine();
     this.recorder = new WavRecorder();
     this.recStems = false;
+    this._bpmAutoPinnedByLock = false;
+    this.entryDismissed = false;
+    this.controlsModalOpen = false;
+    this.toastTimer = null;
+    this.lastRecHudSyncMs = 0;
     this.lastEntityAudioMs = 0;
     this.lastCombatSyncMs = 0;
     this.lastDawUiSyncMs = 0;
@@ -223,15 +228,18 @@ class HaecceitySdfApp {
     this.dawConsole = new DawConsoleUI(document.getElementById('daw-console'), {
       onTogglePlay: () => this.toggleTransport(),
       onToggleBpmLock: () => {
+        this._bpmAutoPinnedByLock = false;
         this.daw.setBpmLock(this.daw.bpmLock === null ? this.coupled.frame.bpm : null);
         this.syncTapeEverywhere({ forceAudio: true });
       },
       onNudgeBpm: (delta) => {
+        this._bpmAutoPinnedByLock = false;
         const cur = this.daw.bpmLock ?? this.coupled.frame.bpm;
         this.daw.setBpmLock(cur + delta);
         this.syncTapeEverywhere({ forceAudio: true });
       },
       onTapTempo: () => {
+        this._bpmAutoPinnedByLock = false;
         this.daw.tapTempo(performance.now());
         this.syncTapeEverywhere({ forceAudio: true });
       },
@@ -300,11 +308,16 @@ class HaecceitySdfApp {
       },
       onToggleCompositionLock: () => {
         if (!this.daw.compositionLock) {
+          this._bpmAutoPinnedByLock = this.daw.bpmLock === null;
           this.daw.lockCurrentSound(this.coupled.frame);
           this.autoErode = false;
           this.audio.sendChamber({ type: 'erodeConfig', enabled: false });
         } else {
           this.daw.compositionLock = false;
+          if (this._bpmAutoPinnedByLock) {
+            this.daw.setBpmLock(null);
+            this._bpmAutoPinnedByLock = false;
+          }
         }
         this.syncTapeEverywhere({ forceAudio: true });
       },
@@ -370,8 +383,7 @@ class HaecceitySdfApp {
       },
       onScenePad: (slotIdx, forceSave) => this.handleSceneSlot(slotIdx, forceSave),
       onToggleStepRing: () => {
-        this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
-        this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 140 });
+        this.toggleStepRing({ fromConsole: true });
       },
       onTogglePath: () => {
         this.daw.togglePathLooper(this.cam, this.weaponMod);
@@ -480,6 +492,7 @@ class HaecceitySdfApp {
     });
 
     this.setupAudioUnlock();
+    this.setupEntryAndControlsUi();
     this.setupHaecceityButton();
     this.setupMobileControls();
     this.setupViewportInteraction();
@@ -713,14 +726,69 @@ class HaecceitySdfApp {
     }
   }
 
+  formatRecTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mins = Math.floor(s / 60);
+    const rem = (s % 60).toFixed(1).padStart(4, '0');
+    return `${String(mins).padStart(2, '0')}:${rem}`;
+  }
+
+  updateRecHud() {
+    const badge = document.getElementById('rec-hud-badge');
+    const timeEl = document.getElementById('rec-hud-time');
+    if (!badge || !timeEl) return;
+    const isRec = !!this.recorder.recording;
+    badge.classList.toggle('is-recording', isRec);
+    if (isRec) {
+      timeEl.textContent = `REC ${this.formatRecTime(this.recorder.getDurationSec())}`;
+    }
+  }
+
+  showHudToast(text, durationMs = 2000) {
+    const el = document.getElementById('hud-toast');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add('is-visible');
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      el.classList.remove('is-visible');
+    }, durationMs);
+  }
+
+  toggleStepRing({ fromConsole = false } = {}) {
+    const active = this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
+    this.renderer.setDawVisuals(
+      this.daw.stepRingOriginVec,
+      this.daw.stepRingMetaVec,
+      this.daw.stepHeightsArr,
+      this.daw.pathOrbVec,
+      this.daw.pathNodesArr,
+      this.daw.totemPosTypeArr,
+      this.daw.totemMetaArr,
+      this.daw.soundNodesPosArr,
+      this.daw.soundNodesStateArr
+    );
+    this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: active ? 140 : 96 });
+    if (active && fromConsole && this.dawConsole?.isOpen) {
+      this.dawConsole.setOpen(false);
+    }
+    this.showHudToast(active ? '3D STEP RING ON — SHOOT PILLARS TO EDIT [O]' : '3D STEP RING OFF');
+    return active;
+  }
+
   async toggleWavRecording() {
     if (!this.recorder.recording) {
       await this.bootAudioAndPlay().catch(() => {});
       const sr = this.audio.ctx?.sampleRate || 48000;
       this.recorder.start(sr);
       this.audio.sendChamber({ type: 'record', active: true });
+      this.updateRecHud();
+      this.showHudToast('RECORDING WAV — PRESS [V] TO STOP & SAVE');
     } else {
       this.audio.sendChamber({ type: 'record', active: false });
+      this.recorder.recording = false;
+      this.updateRecHud();
+      this.showHudToast('SAVING LOSSLESS WAV...');
       setTimeout(() => {
         if (this.recStems) {
           const stems = this.recorder.stopAndEncodeStems();
@@ -731,6 +799,7 @@ class HaecceitySdfApp {
           const wavBytes = this.recorder.stopAndEncode();
           if (wavBytes) this.recorder.triggerDownload(wavBytes, 'haecceity-sdf');
         }
+        this.updateRecHud();
       }, 60);
     }
   }
@@ -1343,15 +1412,115 @@ class HaecceitySdfApp {
     return hit;
   }
 
+  dismissEntryOverlay({ startAudio = true } = {}) {
+    if (this.entryDismissed) return;
+    this.entryDismissed = true;
+    const overlay = document.getElementById('entry-overlay');
+    if (overlay) {
+      overlay.classList.remove('is-visible');
+      overlay.setAttribute('aria-hidden', 'true');
+    }
+    if (startAudio) {
+      this.audio.unlock();
+      void this.bootAudioAndPlay().catch((err) => console.error(err));
+    }
+  }
+
+  setControlsModalOpen(open) {
+    this.controlsModalOpen = !!open;
+    const modal = document.getElementById('controls-modal');
+    const helpBtn = document.getElementById('help-toggle-btn');
+    if (modal) {
+      modal.classList.toggle('is-open', this.controlsModalOpen);
+      modal.setAttribute('aria-hidden', this.controlsModalOpen ? 'false' : 'true');
+    }
+    if (helpBtn) {
+      helpBtn.classList.toggle('is-active', this.controlsModalOpen);
+      helpBtn.setAttribute('aria-expanded', this.controlsModalOpen ? 'true' : 'false');
+    }
+    if (this.controlsModalOpen && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+  }
+
+  setupEntryAndControlsUi() {
+    const overlay = document.getElementById('entry-overlay');
+    const startBtn = document.getElementById('entry-start-btn');
+    const dawBtn = document.getElementById('daw-toggle-btn');
+    const helpBtn = document.getElementById('help-toggle-btn');
+    const modal = document.getElementById('controls-modal');
+    const modalClose = document.getElementById('controls-close-btn');
+    const recBadge = document.getElementById('rec-hud-badge');
+
+    if (startBtn) {
+      startBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        startBtn.blur();
+        this.dismissEntryOverlay({ startAudio: true });
+      });
+    }
+    if (overlay) {
+      overlay.addEventListener('pointerdown', (e) => e.stopPropagation());
+      overlay.addEventListener('click', (e) => {
+        if (e.target.closest('a[href]')) return;
+        e.stopPropagation();
+        this.dismissEntryOverlay({ startAudio: true });
+      });
+    }
+    if (dawBtn) {
+      dawBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      dawBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dawBtn.blur();
+        this.dismissEntryOverlay({ startAudio: true });
+        this.setControlsModalOpen(false);
+        this.dawConsole?.toggle();
+      });
+    }
+    if (helpBtn) {
+      helpBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      helpBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        helpBtn.blur();
+        this.dismissEntryOverlay({ startAudio: true });
+        this.setControlsModalOpen(!this.controlsModalOpen);
+      });
+    }
+    if (modal) {
+      modal.addEventListener('pointerdown', (e) => e.stopPropagation());
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) this.setControlsModalOpen(false);
+      });
+    }
+    if (modalClose) {
+      modalClose.addEventListener('click', (e) => {
+        e.stopPropagation();
+        modalClose.blur();
+        this.setControlsModalOpen(false);
+      });
+    }
+    if (recBadge) {
+      recBadge.addEventListener('pointerdown', (e) => e.stopPropagation());
+      recBadge.addEventListener('click', (e) => {
+        e.stopPropagation();
+        recBadge.blur();
+        void this.toggleWavRecording();
+      });
+    }
+  }
+
   setupHaecceityButton() {
     const btn = document.getElementById('haecceity-btn');
     if (!btn) return;
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       btn.blur(); // Ensure Space never re-triggers rerandomise!
+      this.dismissEntryOverlay({ startAudio: true });
       this.audio.unlock();
       void this.bootAudioAndPlay().catch((err) => console.error(err));
       this.rerollHaecceityScene();
+      this.showHudToast('RANDOMIZED WORLD & PATCH [R]');
     });
   }
 
@@ -1736,20 +1905,50 @@ class HaecceitySdfApp {
 
   setupKeyboard() {
     window.addEventListener('keydown', async (e) => {
+      const targetTag = e.target && e.target.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') {
+        if (e.code === 'Escape') {
+          e.target.blur();
+        }
+        if (e.code !== 'Tab' && e.code !== 'Escape') return;
+      }
+
+      // First-load 1-click entry overlay: Enter/Space enters immediately
+      if (!this.entryDismissed) {
+        if (e.code === 'Enter' || e.code === 'Space') {
+          e.preventDefault();
+          this.dismissEntryOverlay({ startAudio: true });
+          return;
+        }
+        this.dismissEntryOverlay({ startAudio: true });
+      }
+
+      // '?' toggles the Controls Cheat-Sheet modal anytime
+      if (e.key === '?' || (e.code === 'Slash' && e.shiftKey)) {
+        e.preventDefault();
+        if (!e.repeat) this.setControlsModalOpen(!this.controlsModalOpen);
+        return;
+      }
+
       // Tab toggles the hidden Studio DAW Console (0 pixels on screen until pressed!)
       if (e.code === 'Tab') {
         e.preventDefault();
-        this.dawConsole?.toggle();
+        if (!e.repeat) {
+          this.setControlsModalOpen(false);
+          this.dawConsole?.toggle();
+        }
         return;
       }
 
       // Enter opens the Sound Source Inspector directly on the hovered/selected 3D Sound Source!
       if (e.code === 'Enter') {
         e.preventDefault();
+        if (e.repeat) return;
         const targetSrc = this.daw.hoveredSourceId || this.daw.selectedSourceId || 'kick';
         if (this.dawConsole?.isOpen && this.dawConsole.activeTab === 'inspector') {
           this.dawConsole.setOpen(false);
         } else {
+          this.setControlsModalOpen(false);
           this.dawConsole?.openInspectorFor(targetSrc);
         }
         return;
@@ -1762,9 +1961,13 @@ class HaecceitySdfApp {
         return;
       }
 
-      // Desktop: hit Escape to close DAW Console (if open) or toggle mouse look (pointer lock)!
+      // Desktop: hit Escape to close Controls Modal / DAW Console (if open) or toggle mouse look (pointer lock)!
       if (e.code === 'Escape') {
         e.preventDefault();
+        if (this.controlsModalOpen) {
+          this.setControlsModalOpen(false);
+          return;
+        }
         if (this.dawConsole?.isOpen) {
           this.dawConsole.setOpen(false);
           return;
@@ -1785,6 +1988,7 @@ class HaecceitySdfApp {
 
       if (e.code === 'KeyP') {
         e.preventDefault();
+        if (e.repeat) return;
         await this.bootAudioAndPlay().catch(() => {});
         if (this.audio.ready) {
           this.playing = !this.playing;
@@ -1793,8 +1997,9 @@ class HaecceitySdfApp {
           this.audio.sendChamber({ type: 'transport', playing: this.playing, bpm });
         }
       } else if (e.code === 'KeyF') {
-        this.toggleCameraMode();
+        if (!e.repeat) this.toggleCameraMode();
       } else if (e.code === 'KeyL') {
+        if (e.repeat) return;
         const hudCanvas = document.getElementById('hud-canvas');
         if (document.pointerLockElement === hudCanvas) document.exitPointerLock?.();
         else {
@@ -1815,7 +2020,7 @@ class HaecceitySdfApp {
       } else if (e.code === 'Digit8' && !e.shiftKey) {
         this.applyPerfFx({ beatRepeatDiv: 16 });
       } else if (e.code === 'Digit9' && !e.shiftKey) {
-        this.applyPerfFx({ freeze: !this.daw.perfFx.freeze });
+        if (!e.repeat) this.applyPerfFx({ freeze: !this.daw.perfFx.freeze });
       } else if (e.code === 'Digit0' && !e.shiftKey) {
         this.applyPerfFx({ djFilter: -0.72 });
       } else if (e.code === 'KeyX') {
@@ -1832,13 +2037,15 @@ class HaecceitySdfApp {
           if (this.cinemaMode && document.pointerLockElement) document.exitPointerLock?.();
         }
       } else if (e.code === 'KeyO') {
-        this.daw.toggleStepRing(this.cam, this.renderer.floorH ?? -1.5625);
-        this.audio.sendChamber({ type: 'weaponFire', weapon: 1, param: 140 });
+        if (!e.repeat) {
+          this.toggleStepRing({ fromConsole: false });
+        }
       } else if (e.code === 'KeyT') {
+        if (e.repeat) return;
         if (e.shiftKey) this.daw.clearPathLooper();
         else this.daw.togglePathLooper(this.cam, this.weaponMod);
       } else if (e.code === 'KeyV') {
-        void this.toggleWavRecording();
+        if (!e.repeat) void this.toggleWavRecording();
       } else if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
         const n = this.renderer.manifest?.backgrounds?.length || 51;
         this.bgCycleIdx = (this.bgCycleIdx + (e.code === 'BracketRight' ? 1 : n - 1) + n) % n;
@@ -1872,13 +2079,20 @@ class HaecceitySdfApp {
       } else if (e.code === 'KeyZ') {
         this.undoMutation();
       } else if (e.code === 'KeyE') {
-        this.autoErode = !this.autoErode;
-        this.audio.sendChamber({ type: 'erodeConfig', enabled: this.autoErode });
+        if (!e.repeat) {
+          this.autoErode = !this.autoErode;
+          this.audio.sendChamber({ type: 'erodeConfig', enabled: this.autoErode });
+        }
       } else if (e.code === 'KeyG') {
-        const next = this.renderer.visualCfg.glitchLayer === 'off' ? 'skybox' : 'off';
-        this.renderer.setVisualConfig({ glitchLayer: next });
+        if (!e.repeat) {
+          const next = this.renderer.visualCfg.glitchLayer === 'off' ? 'skybox' : 'off';
+          this.renderer.setVisualConfig({ glitchLayer: next });
+        }
       } else if (e.code === 'KeyR') {
-        this.rerollHaecceityScene();
+        if (!e.repeat) {
+          this.rerollHaecceityScene();
+          this.showHudToast('RANDOMIZED WORLD & PATCH [R]');
+        }
       }
     });
 
@@ -2197,6 +2411,11 @@ class HaecceitySdfApp {
         cinemaMode: this.cinemaMode,
         soundMarkers,
       });
+
+      if (this.recorder.recording && now - this.lastRecHudSyncMs >= 80) {
+        this.lastRecHudSyncMs = now;
+        this.updateRecHud();
+      }
 
       if (this.dawConsole?.isOpen && now - this.lastDawUiSyncMs >= 50) {
         this.lastDawUiSyncMs = now;
