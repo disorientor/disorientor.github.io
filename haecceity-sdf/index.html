@@ -39,19 +39,36 @@
   <canvas id="gl-canvas" aria-hidden="true"></canvas>
   <canvas id="hud-canvas"></canvas>
 
-  <!-- Floating live WAV recording badge (visible anytime REC [V] is active, even with DAW closed) -->
-  <button type="button" id="rec-hud-badge" class="rec-hud-badge" title="Recording WAV — click or press [V] to stop &amp; download" aria-live="polite">
+  <!-- Floating live WAV / CLIP / MIC recording badge -->
+  <button type="button" id="rec-hud-badge" class="rec-hud-badge" title="Recording active — click to stop &amp; save" aria-live="polite">
     <span class="rec-dot" aria-hidden="true"></span>
     <span id="rec-hud-time">REC 00:00.0</span>
-    <span class="rec-hud-key">[V]</span>
+    <span id="rec-hud-key" class="rec-hud-key">[V]</span>
   </button>
 
-  <!-- Subtle status toast for instant feedback (Step Ring, REC, Reroll, etc.) -->
+  <!-- Active Sample / Mic Orb status pill (visible only when a custom audio/mic orb is loaded) -->
+  <div id="sample-hud-pill" class="sample-hud-pill" aria-live="polite">
+    <span id="sample-hud-label" class="sample-hud-label">MIC ORB</span>
+    <button type="button" id="sample-mute-btn" class="sample-pill-btn" title="Mute / Unmute Sample Orb">MUTE</button>
+    <button type="button" id="sample-clear-btn" class="sample-pill-btn sample-pill-del" title="Remove Sample Orb">×</button>
+  </div>
+
+  <!-- Full-screen drag-and-drop audio sample overlay (0px until dragging a file over window) -->
+  <div id="drop-audio-overlay" class="drop-audio-overlay" aria-hidden="true">
+    <div class="drop-audio-box">
+      <div class="drop-audio-title">DROP AUDIO FILE (.WAV / .MP3 / .OGG)</div>
+      <div class="drop-audio-sub">AUTO-SLICES ACROSS THE 3D STEP RING &amp; SPAWNS A SHOOTABLE 3D SAMPLE ORB</div>
+    </div>
+  </div>
+
+  <!-- Subtle status toast for instant feedback (Step Ring, REC, Shotgun, Acoustic Carve, etc.) -->
   <div id="hud-toast" class="hud-toast" role="status" aria-live="polite"></div>
 
-  <!-- Top-right HUD: separated brand home link, [TAB] DAW, [R] RANDOM (safe from accidental nuke), and [?] controls -->
+  <!-- Top-right HUD: separated brand home link, [M] MIC orb, CLIP video rec, [TAB] DAW, [R] RANDOM, and [?] controls -->
   <nav class="hud-top-right" aria-label="Quick navigation and controls">
     <a id="haecceity-brand" class="hud-brand-link" href="../" title="Back to disorientor.dev">haecceity//sdf</a>
+    <button type="button" id="mic-orb-btn" class="hud-pill-btn" title="Hold [M] or click to record mic into a 3D shootable orb">[M] MIC</button>
+    <button type="button" id="clip-rec-btn" class="hud-pill-btn" title="Record 15s synced video + audio clip [Shift+V]">CLIP</button>
     <button type="button" id="daw-toggle-btn" class="hud-pill-btn" title="Open 6-Channel DAW &amp; Sequencer [TAB]">[TAB] DAW</button>
     <button type="button" id="haecceity-btn" class="hud-pill-btn hud-pill-warn" title="Rerandomise world &amp; patch [R]">[R] RANDOM</button>
     <button type="button" id="help-toggle-btn" class="hud-pill-btn hud-pill-help" title="Controls &amp; Shortcuts [?]" aria-expanded="false">?</button>
@@ -70,11 +87,11 @@
       </button>
 
       <div class="entry-controls-grid" aria-label="Controls overview">
-        <div class="entry-ctrl-item"><kbd>WASD</kbd><span>Move · <kbd>SPACE</kbd> Jump · <kbd>X</kbd> Dash</span></div>
-        <div class="entry-ctrl-item"><kbd>MOUSE</kbd><span>Drag / <kbd>L</kbd> Look · <kbd>LMB/RMB</kbd> Fire</span></div>
-        <div class="entry-ctrl-item"><kbd>1–6</kbd><span>Switch Weapons (Morph · Carve · Stretch · Warp · XOR · Null)</span></div>
-        <div class="entry-ctrl-item"><kbd>TAB</kbd><span>Open Full 6-Channel DAW, Sequencer &amp; Inspector</span></div>
-        <div class="entry-ctrl-item"><kbd>O</kbd><span>Spawn / Hide 3D Step Ring (shoot pillars to edit beat)</span></div>
+        <div class="entry-ctrl-item"><kbd>LMB</kbd><span>Shoot glowing 3D Step Pillars right in front of you to chop the beat</span></div>
+        <div class="entry-ctrl-item"><kbd>1–4</kbd><span>Step Laser · Break Shotgun · Gravity Grab (throw orbs!) · Black Hole</span></div>
+        <div class="entry-ctrl-item"><kbd>M / DROP</kbd><span>Hold <kbd>M</kbd> for Mic-to-Orb sampler · Drag &amp; drop any .wav/.mp3</span></div>
+        <div class="entry-ctrl-item"><kbd>WASD</kbd><span>Move · <kbd>SPACE</kbd> Jump · <kbd>DRAG/L</kbd> Look · <kbd>O</kbd> Toggle Step Ring</span></div>
+        <div class="entry-ctrl-item"><kbd>TAB</kbd><span>Full 6-Channel DAW &amp; Sequencer · <kbd>SHIFT+V</kbd> Record 15s Video Clip</span></div>
         <div class="entry-ctrl-item"><kbd>V</kbd><span>Record WAV · <kbd>R</kbd> Random Patch · <kbd>Z</kbd> Undo · <kbd>?</kbd> Help</span></div>
       </div>
 
@@ -103,17 +120,19 @@
           <div class="controls-row"><kbd>X / C</kbd><span>Kinetic Dash / Air Ground-Slam</span></div>
           <div class="controls-row"><kbd>DRAG / L</kbd><span>Look Around / Toggle FPS Pointer Lock</span></div>
           <div class="controls-row"><kbd>LMB / RMB / WHEEL</kbd><span>Fire / Alt-Fire / Scrub Surface or Sound Node</span></div>
-          <div class="controls-row"><kbd>1 – 6</kbd><span>Morph · Carve · Stretch · Warp · XOR · Null</span></div>
+          <div class="controls-row"><kbd>1 – 6</kbd><span>Step Laser · Break Shotgun · Gravity Grab · Black Hole · Bit Glitch · Erase</span></div>
+          <div class="controls-row"><kbd>M / DROP</kbd><span>Hold [M] Mic-to-Orb Sampler · Drag-Drop .wav/.mp3 onto canvas</span></div>
           <div class="controls-row"><kbd>F</kbd><span>Toggle FPS / Orbit Camera · <kbd>H</kbd> Cinema Autopilot</span></div>
         </div>
         <div class="controls-sec">
           <div class="controls-sec-title">SPATIAL DAW &amp; LIVE PERFORMANCE</div>
           <div class="controls-row"><kbd>TAB</kbd><span>Toggle 6-Channel DAW, 9-Lane Sequencer &amp; VM Live-Coder</span></div>
           <div class="controls-row"><kbd>ENTER</kbd><span>Inspect Hovered 3D Sound Node</span></div>
-          <div class="controls-row"><kbd>O</kbd><span>Toggle 3D 16-Step Sequencer Ring (shoot pillars!)</span></div>
+          <div class="controls-row"><kbd>O</kbd><span>Toggle 3D 16-Step Sequencer Ring (pre-spawned on entry!)</span></div>
           <div class="controls-row"><kbd>T / Y / I</kbd><span>3D Path Looper / Drop Sound Totem / Sonar Ping</span></div>
           <div class="controls-row"><kbd>7 / 8 / 9 / 0</kbd><span>Tape Stop / Beat Repeat / Freeze / DJ Filter</span></div>
-          <div class="controls-row"><kbd>V / P / R / Z</kbd><span>Record WAV / Play-Pause / Randomize World / Undo</span></div>
+          <div class="controls-row"><kbd>V / SHIFT+V</kbd><span>Record Lossless WAV / Record 15s Synced Video Clip</span></div>
+          <div class="controls-row"><kbd>P / R / Z</kbd><span>Play-Pause / Randomize World / Undo</span></div>
         </div>
       </div>
       <div class="controls-footer">
@@ -131,7 +150,7 @@
   <!-- Minimal bottom-left 2-word weapon explanation + hovered 3D sound source prompt -->
   <div id="weapon-hud-bl" class="weapon-hud-bl" aria-live="polite">
     <div id="source-hover-hint" class="source-hover-hint"></div>
-    <div id="weapon-hint" class="weapon-hint">1 · MORPH VOICE</div>
+    <div id="weapon-hint" class="weapon-hint">1 · STEP LASER</div>
   </div>
 
   <!-- Hidden Tab-Toggleable Studio DAW Console (0 pixels on screen until Tab is pressed) -->
@@ -150,6 +169,6 @@
     </div>
   </div>
 
-  <script type="module" src="./src/ui/app.js"></script>
+  <script type="module" src="./src/ui/app.js?v=11"></script>
 </body>
 </html>

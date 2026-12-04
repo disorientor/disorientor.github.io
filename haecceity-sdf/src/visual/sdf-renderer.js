@@ -277,34 +277,64 @@ vec2 mapWeaponSDF(vec3 vp) {
     float cryst = (abs(crP.x) + abs(crP.y) + abs(crP.z) - (0.044 + u_weaponFlash * 0.018)) * INV_SQRT3;
     res = opU2(res, vec2(cryst, 5.0));
   } else if (u_weaponIdx == 2) {
-    // 02: BORE-LANCE — Heavy cutaway brutalist acoustic bore cannon with glowing molten plasma core & recoil pistons!
-    float slide = u_weaponRecoil * 0.095;
-    // Chamfered armored breech housing
-    float housing = sdRoundBox(p - vec3(0.0, -0.022, -0.08), vec3(0.078, 0.062, 0.155), 0.016);
-    float shroud = sdRoundBox(p - vec3(0.0, 0.036, 0.02), vec3(0.052, 0.022, 0.175), 0.008);
-    res = opU2(res, vec2(smin(housing, shroud, 0.012), 1.0));
+    // 02: BREAK SHOTGUN — Beefy Classic FPS 12-Gauge Double-Barrel Pump Shotgun!
+    // Anchored further down-and-right in lower-right viewport, scaled 1.45x bigger,
+    // and canted INWARD (-0.26 rad in XZ) so the twin barrels point cleanly toward the center reticle!
+    vec3 sgAnchor = vec3(
+      0.43 * wScaleX + u_weaponBob.x * 0.017 + u_weaponSway.x * 0.0020,
+      -0.31 + u_weaponBob.y * 0.015 + u_weaponSway.y * 0.0018 - swapDrop - u_weaponRecoil * 0.026,
+      0.62 - u_weaponRecoil * 0.095
+    );
+    vec3 sp = vp - sgAnchor;
+    // Negative XZ rotation aims local +Z barrels INWARD (-X) toward the center crosshair!
+    sp.yz = rot2(sp.yz, 0.14 - u_weaponRecoil * 0.24 - (1.0 - u_weaponSwap) * 0.58);
+    sp.xy = rot2(sp.xy, -u_weaponSway.x * 0.008 - u_weaponBob.x * 0.028);
+    sp.xz = rot2(sp.xz, -0.28);
 
-    // Cutaway ribbed titanium rotary barrel cage recoiling along Z!
-    vec3 bp = p - vec3(0.0, 0.014, 0.20 - slide);
-    float outerTube = sdCylZ(bp, 0.052, 0.175);
-    float boreHole = sdCylZ(bp - vec3(0.0, 0.0, 0.02), 0.032, 0.19);
-    // Cut wide lateral viewing windows into the cage so the glowing core shines straight through!
-    float cageCut = sdBox(vec3(bp.x, bp.y, mod(bp.z + 0.03, 0.058) - 0.029), vec3(0.07, 0.026, 0.018));
-    float muzzleRing = sdCylZ(bp - vec3(0.0, 0.0, 0.145), 0.064 + u_weaponFlash * 0.01, 0.020);
-    float barrel = min(max(max(outerTube, -boreHole), -cageCut), max(muzzleRing, -boreHole));
-    res = opU2(res, vec2(barrel, 2.0));
+    float sgScale = 1.42;
+    sp /= sgScale;
+    float pumpSlide = sin(clamp(u_weaponRecoil * 2.1, 0.0, 3.14159)) * 0.095;
 
-    // Twin warm-copper hydraulic recoil piston rods on the flanks
-    vec3 rodP = vec3(abs(p.x) - 0.066, p.y - 0.008, p.z - (0.11 - slide * 0.65));
-    float piston = sdCylZ(rodP, 0.011, 0.135);
-    float collar = sdCylZ(rodP - vec3(0.0, 0.0, 0.11), 0.017, 0.014);
-    res = opU2(res, vec2(min(piston, collar), 3.0));
+    // 1. Classic walnut/copper wooden shotgun stock sweeping down-and-back into bottom-right corner (mat 3.0)
+    vec3 stkP = sp - vec3(0.0, -0.042, -0.175);
+    stkP.yz = rot2(stkP.yz, -0.26);
+    float stock = sdRoundBox(stkP, vec3(0.020, 0.030, 0.130), 0.010);
 
-    // Exposed molten plasma core inside cutaway barrel + top pressure conduit
-    float core = sdCylZ(bp, 0.022 + u_weaponFlash * 0.012 + u_kickEnv * 0.004, 0.16);
-    float strip = sdBox(p - vec3(0.0, 0.060, 0.02), vec3(0.012, 0.005, 0.135));
-    res = opU2(res, vec2(core, 5.0));
-    res = opU2(res, vec2(strip, 4.0));
+    // 2. Slim flat-sided blued-steel shotgun receiver with side ejection port & trigger guard (mat 1.0)
+    float receiver = sdRoundBox(sp - vec3(0.0, 0.002, -0.025), vec3(0.026, 0.034, 0.108), 0.006);
+    float ejPort = sdBox(sp - vec3(-0.022, 0.010, 0.005), vec3(0.014, 0.011, 0.032));
+    float trigRing = max(sdTorusXY(sp.zyx - vec3(-0.025, -0.038, 0.0), vec2(0.018, 0.004)), abs(sp.x) - 0.008);
+    float steelBody = min(max(receiver, -ejPort), trigRing);
+    float muzzleClamp = sdRoundBox(sp - vec3(0.0, 0.002, 0.275), vec3(0.038, 0.030, 0.012), 0.003);
+    res = opU2(res, vec2(min(steelBody, muzzleClamp) * sgScale, 1.0));
+
+    // Exposed brass 12-gauge shell glint visible inside the ejection port
+    float brassShell = sdCylZ(sp - vec3(-0.013, 0.010, 0.005 - pumpSlide * 0.3), 0.0095, 0.024);
+
+    // 3. Punchy sawn-off / tactical twin side-by-side 12-gauge steel shotgun barrels (mat 2.0)!
+    vec3 bPair = vec3(abs(sp.x) - 0.0185, sp.y - 0.018, sp.z - 0.195);
+    float twinBarrels = sdCylZ(bPair, 0.0165, 0.150);
+    float twinBores = sdCylZ(bPair - vec3(0.0, 0.0, 0.018), 0.0105, 0.160);
+    float magTube = sdCylZ(sp - vec3(0.0, -0.014, 0.175), 0.014, 0.125);
+    float rib = sdBox(sp - vec3(0.0, 0.033, 0.195), vec3(0.0045, 0.0035, 0.145));
+    float barrels = min(min(max(twinBarrels, -twinBores), magTube), rib);
+    res = opU2(res, vec2(barrels * sgScale, 2.0));
+
+    // 4. Chunky ribbed wooden pump-action forend wrapping visibly around the lower sides (mat 3.0)!
+    vec3 pmpP = sp - vec3(0.0, -0.014, 0.168 - pumpSlide);
+    float pmpCore = sdRoundBox(pmpP, vec3(0.034, 0.023, 0.068), 0.011);
+    float pmpRibs = sdBox(vec3(pmpP.x, pmpP.y, mod(pmpP.z + 0.011, 0.022) - 0.011), vec3(0.044, 0.032, 0.004));
+    float forend = max(pmpCore, -pmpRibs);
+    res = opU2(res, vec2(min(min(stock, forend), brassShell) * sgScale, 3.0));
+
+    // 5. Crisp glowing front iron bead sight at muzzle tip + fiery twin-barrel blast on fire (mat 5.0)!
+    float beadSight = length(sp - vec3(0.0, 0.042, 0.338)) - 0.007;
+    res = opU2(res, vec2(beadSight * sgScale, 5.0));
+    if (u_weaponFlash > 0.06) {
+      vec3 mfP = vec3(abs(sp.x) - 0.0185, sp.y - 0.018, sp.z - (0.365 + u_weaponFlash * 0.042));
+      float blast = length(mfP * vec3(1.0, 1.0, 0.5)) - (0.018 + u_weaponFlash * 0.044);
+      res = opU2(res, vec2(blast * sgScale, 5.0));
+    }
   } else if (u_weaponIdx == 3) {
     // 03: CALIPER-BEAM — Precision optical vernier caliper rig with sliding 3D jaws & spinning brass thumbwheel!
     float jawGap = 0.044 + u_weaponParam * 0.068 + u_weaponRecoil * 0.022;
@@ -472,14 +502,26 @@ vec3 evalVolumetricBeam(vec3 ro, vec3 rd, float maxT) {
     float waveOff = sin(u * 26.0 - u_time * 38.0) * 0.045 * sin(u * 3.14159);
     glow += c2 * exp(-abs(dist - abs(waveOff)) * 42.0) * 0.55 * (1.0 - age);
   } else if (u_beamType == 2) {
-    // 2:SUB — Pressurized 3D plasma bore cone + scorching thermal slug + collapsing shock-rings!
-    vec3 col = (u_beamAlt == 1) ? vec3(0.24, 0.92, 0.96) : c1;
-    float coneR = 0.03 + u * 0.24;
-    float coneShell = exp(-abs(dist - coneR) * 20.0) * 0.65;
-    float slugU = clamp(age * 2.1, 0.0, 1.0);
-    float slugTail = smoothstep(slugU - 0.32, slugU, u) * (1.0 - smoothstep(slugU, slugU + 0.05, u));
-    float core = exp(-dist * 34.0) * (0.45 + slugTail * 2.0);
-    glow += col * (coneShell + core * 1.3) + vec3(1.0) * exp(-dist * 70.0) * slugTail * 1.5;
+    // 2:BREAK SHOTGUN — 7 diverging 12-gauge buckshot pellet tracers fanning out in a real shotgun cone!
+    if (u_beamAlt == 1) {
+      // Alt-fire seal pulse (cool cyan surgical beam)
+      float core = exp(-dist * 36.0) * (1.0 - age * 0.7);
+      glow += vec3(0.24, 0.92, 0.96) * core * 1.6;
+    } else {
+      float pelletU = clamp(age * 2.8, 0.0, 1.0);
+      float streakMask = smoothstep(pelletU - 0.42, pelletU, u) * (1.0 - smoothstep(pelletU, pelletU + 0.06, u));
+      float coneSpread = 0.02 + u * 0.44;
+      // Center slug + 6 radial buckshot pellets fanning outward!
+      float minPelletD = dist;
+      for (int k = 0; k < 6; k++) {
+        float ang = float(k) * 1.0471975 + 0.25;
+        vec3 pOff = (bX * cos(ang) + bY * sin(ang)) * coneSpread * (0.72 + 0.28 * float(k & 1));
+        minPelletD = min(minPelletD, length(perp - pOff));
+      }
+      float tracers = exp(-minPelletD * 52.0) * (0.28 + streakMask * 2.2);
+      float muzzleFlashCone = exp(-u * 9.0) * exp(-dist * 10.0) * (1.0 - age) * 1.8;
+      glow += mix(c1, c2, 0.55) * (tracers * 1.45 + muzzleFlashCone) + vec3(1.0, 0.95, 0.85) * exp(-minPelletD * 95.0) * streakMask * 1.9;
+    }
   } else if (u_beamType == 3) {
     // 3:±P — Twin parallel 3D vernier caliper rails with animated sliding pulse ticks!
     float dirSign = (u_beamAlt == 1) ? -1.0 : 1.0;
@@ -1098,24 +1140,25 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
-  // 7. Spatial DAW: 3D 16-Step Sequencer Arc (cheap radial shell early-out)
+  // 7. Spatial DAW: 3D 16-Step Sequencer Arc (spacious ~123° monolith arc — clean gaps & zero wall overlap!)
   if (u_stepRingOrigin.w > 0.5) {
     vec3 rq = worldP - u_stepRingOrigin.xyz;
-    float rDist = abs(length(rq.xz) - u_stepRingMeta.z) - 0.35;
-    float yDist = abs(rq.y - 0.95) - 1.25;
+    float rDist = abs(length(rq.xz) - u_stepRingMeta.z) - 0.30;
+    float yDist = abs(rq.y - 0.72) - 0.92;
     if (max(rDist, yDist) < bestD) {
       float curS = u_stepRingMeta.y;
+      float hovS = u_stepRingMeta.w;
       for (int s = 0; s < 16; s++) {
         float u = float(s) / 15.0;
-        float ang = u_stepRingMeta.x + (u - 0.5) * 3.7070793;
+        float ang = u_stepRingMeta.x + (u - 0.5) * 2.15;
         vec3 pPos = u_stepRingOrigin.xyz + vec3(sin(ang) * u_stepRingMeta.z, u_stepHeights[s] * 0.5, -cos(ang) * u_stepRingMeta.z);
         vec3 pq = worldP - pPos;
-        vec3 b = abs(pq) - vec3(0.11, u_stepHeights[s] * 0.5, 0.11);
-        float dPil = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.02;
+        vec3 b = abs(pq) - vec3(0.085, u_stepHeights[s] * 0.5, 0.085);
+        float dPil = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.018;
         if (dPil < bestD) {
           bestD = dPil;
           bestId = -30 - s;
-          bestMat = (abs(float(s) - curS) < 0.5) ? 29 : 28;
+          bestMat = (abs(float(s) - curS) < 0.5 || (hovS >= -0.5 && abs(float(s) - hovS) < 0.5)) ? 29 : 28;
         }
       }
     }

@@ -107,10 +107,10 @@ export const OPCODE_META = [
 ];
 
 export const PATCH_TOOLS = [
-  { id: 'mutate',  key: '1', label: 'MUT',  twoWord: 'MORPH VOICE',   hint: 'TRANS-FORK — LMB: transmute shape & voice | RMB: reverse cycle' },
-  { id: 'carve',   key: '2', label: 'SUB',  twoWord: 'CARVE FILTER',  hint: 'BORE-LANCE — LMB: carve aperture / mute | RMB: seal / solo' },
-  { id: 'stretch', key: '3', label: '±P',   twoWord: 'STRETCH PITCH', hint: 'CALIPER-BEAM — HOLD LMB: stretch / raise | HOLD RMB: shrink / lower' },
-  { id: 'warp',    key: '4', label: 'WRP',  twoWord: 'WARP FX',       hint: 'TORSION-COIL — LMB: wind FM/fold/FX | RMB: unwind geometry' },
+  { id: 'mutate',  key: '1', label: 'MUT',  twoWord: 'STEP LASER',    hint: 'STEP-LASER — LMB: toggle step / morph voice | RMB: reverse cycle' },
+  { id: 'carve',   key: '2', label: 'SUB',  twoWord: 'BREAK SHOTGUN', hint: 'BREAK-SHOTGUN — LMB: scramble 5 steps / carve acoustic aperture | RMB: seal / solo' },
+  { id: 'stretch', key: '3', label: '±P',   twoWord: 'GRAVITY GRAB',  hint: 'GRAVITY-GRAB — HOLD LMB: grab & throw 3D sound orbs / stretch | RMB: launch / shrink' },
+  { id: 'warp',    key: '4', label: 'WRP',  twoWord: 'BLACK HOLE',    hint: 'BLACK-HOLE — LMB: 2-bar freeze/implosion grenade + warp FX | RMB: unwind geometry' },
   { id: 'xor',     key: '5', label: 'XOR',  twoWord: 'BIT GLITCH',    hint: 'ALU-SCATTER — LMB: bitcrush XOR glitch | RMB: bit-invert phase' },
   { id: 'nop',     key: '6', label: 'NULL', twoWord: 'ERASE NODE',    hint: 'EXCISION-RAIL — HOLD LMB: excise / mute | RMB: repair/restore' },
 ];

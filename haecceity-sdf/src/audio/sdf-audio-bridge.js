@@ -84,7 +84,7 @@ export class SdfHaecceityAudioBridge {
         }
 
         const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=9', import.meta.url).href;
-        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=8', import.meta.url).href;
+        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=9', import.meta.url).href;
 
         await Promise.all([
           ctx.audioWorklet.addModule(haecceityUrl),
@@ -147,6 +147,7 @@ export class SdfHaecceityAudioBridge {
         this.chamberNode.connect(this.masterLimiter);
         this.masterLimiter.connect(ctx.destination);
 
+        this.captureDest = null;
         this.ready = true;
 
         for (const msg of this.pendingHaecceity) {
@@ -185,6 +186,21 @@ export class SdfHaecceityAudioBridge {
     } else {
       this.pendingChamber.push(msg);
     }
+  }
+
+  getMasterBus() {
+    return this.masterLimiter || this.ctx?.destination || null;
+  }
+
+  getMasterCaptureStream() {
+    if (!this.ctx || !this.masterLimiter || typeof this.ctx.createMediaStreamDestination !== 'function') {
+      return null;
+    }
+    if (!this.captureDest) {
+      this.captureDest = this.ctx.createMediaStreamDestination();
+      this.masterLimiter.connect(this.captureDest);
+    }
+    return this.captureDest.stream;
   }
 
   setPerfBypassDry(bypass) {

@@ -9,7 +9,7 @@
  */
 
 import { computeCameraBasis } from '../sdf/sdf-vm.js';
-import { FpsWeaponSystem, WEAPON_DEFS } from './fps-weapons.js';
+import { FpsWeaponSystem, WEAPON_DEFS } from './fps-weapons.js?v=2';
 
 function project3D(pt, basis, vw, vh) {
   const dx = pt[0] - basis.ro[0];
@@ -49,11 +49,12 @@ export class SdfHudOverlay {
     this.dashCharges = 2;
     this.cinemaMode = false;
     this.soundMarkers = []; // [{ id, label, color, pos, peak, muted, solo, hovered, summary }]
+    this.hoveredStepPillar = null; // { step, pos, summary }
 
     this.weapons = new FpsWeaponSystem();
   }
 
-  setState({ hoverHit, pointerLocked, targetIntegrity, beatPhase, onBeatNow, combo, dashCharges, cinemaMode, soundMarkers }) {
+  setState({ hoverHit, pointerLocked, targetIntegrity, beatPhase, onBeatNow, combo, dashCharges, cinemaMode, soundMarkers, hoveredStepPillar }) {
     if (hoverHit !== undefined) this.hoverHit = hoverHit;
     if (typeof pointerLocked === 'boolean') this.pointerLocked = pointerLocked;
     if (typeof targetIntegrity === 'number') this.targetIntegrity = targetIntegrity;
@@ -63,6 +64,7 @@ export class SdfHudOverlay {
     if (typeof dashCharges === 'number') this.dashCharges = dashCharges;
     if (typeof cinemaMode === 'boolean') this.cinemaMode = cinemaMode;
     if (Array.isArray(soundMarkers)) this.soundMarkers = soundMarkers;
+    if (hoveredStepPillar !== undefined) this.hoveredStepPillar = hoveredStepPillar;
   }
 
   triggerCritFlash() {
@@ -224,6 +226,38 @@ export class SdfHudOverlay {
       ctx.restore();
     }
 
+    // 2d. Hovered 3D Step Ring Pillar Target Bracket & Live Step Label!
+    if (!this.cinemaMode && this.hoveredStepPillar && this.hoveredStepPillar.pos) {
+      const sp = proj(this.hoveredStepPillar.pos);
+      if (sp) {
+        ctx.save();
+        ctx.font = '10px "Departure Mono", ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        const rad = 16;
+        ctx.strokeStyle = wDef.color;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(sp.x - rad, sp.y - rad + 5); ctx.lineTo(sp.x - rad, sp.y - rad); ctx.lineTo(sp.x - rad + 5, sp.y - rad);
+        ctx.moveTo(sp.x + rad - 5, sp.y - rad); ctx.lineTo(sp.x + rad, sp.y - rad); ctx.lineTo(sp.x + rad, sp.y - rad + 5);
+        ctx.moveTo(sp.x - rad, sp.y + rad - 5); ctx.lineTo(sp.x - rad, sp.y + rad); ctx.lineTo(sp.x - rad + 5, sp.y + rad);
+        ctx.moveTo(sp.x + rad - 5, sp.y + rad); ctx.lineTo(sp.x + rad, sp.y + rad); ctx.lineTo(sp.x + rad, sp.y + rad - 5);
+        ctx.stroke();
+
+        const stepNum = String(this.hoveredStepPillar.step + 1).padStart(2, '0');
+        const label = `STEP ${stepNum} · ${this.hoveredStepPillar.summary || 'EMPTY'}`;
+        const tw = ctx.measureText(label).width + 12;
+        ctx.fillStyle = 'rgba(4, 8, 12, 0.88)';
+        ctx.fillRect(sp.x - tw * 0.5, sp.y - rad - 18, tw, 15);
+        ctx.strokeStyle = wDef.color;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sp.x - tw * 0.5, sp.y - rad - 18, tw, 15);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(label, sp.x, sp.y - rad - 5);
+        ctx.restore();
+      }
+    }
+
     // 3. Minimal geometric weapon-colored reticle + beat window + combo pips + dash ticks
     if (isFps && !this.cinemaMode) {
       const mx = vw * 0.5;
@@ -231,16 +265,38 @@ export class SdfHudOverlay {
       const locked = this.hoverHit && this.hoverHit.hit && this.hoverHit.inst >= 0;
       const gap = 4 + this.weapons.recoil * 8;
       const arm = 6;
-      ctx.strokeStyle = locked ? wDef.color : 'rgba(228, 238, 235, 0.55)';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(mx - gap - arm, my); ctx.lineTo(mx - gap, my);
-      ctx.moveTo(mx + gap, my); ctx.lineTo(mx + gap + arm, my);
-      ctx.moveTo(mx, my - gap - arm); ctx.lineTo(mx, my - gap);
-      ctx.moveTo(mx, my + gap); ctx.lineTo(mx, my + gap + arm);
-      ctx.stroke();
-      ctx.fillStyle = wDef.accent;
-      ctx.fillRect(mx - 1, my - 1, 2, 2);
+      if (this.weapons.activeTool === 'carve') {
+        // Wide 12-gauge circular buckshot spread reticle for 2 · BREAK SHOTGUN!
+        const spreadR = 24 + this.weapons.recoil * 18;
+        ctx.save();
+        ctx.strokeStyle = locked ? wDef.color : 'rgba(255, 138, 82, 0.72)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.arc(mx, my, spreadR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(mx - spreadR - 6, my); ctx.lineTo(mx - spreadR + 2, my);
+        ctx.moveTo(mx + spreadR - 2, my); ctx.lineTo(mx + spreadR + 6, my);
+        ctx.moveTo(mx, my - spreadR - 6); ctx.lineTo(mx, my - spreadR + 2);
+        ctx.moveTo(mx, my + spreadR - 2); ctx.lineTo(mx, my + spreadR + 6);
+        ctx.stroke();
+        ctx.fillStyle = wDef.accent;
+        ctx.fillRect(mx - 1.5, my - 1.5, 3, 3);
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = locked ? wDef.color : 'rgba(228, 238, 235, 0.55)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(mx - gap - arm, my); ctx.lineTo(mx - gap, my);
+        ctx.moveTo(mx + gap, my); ctx.lineTo(mx + gap + arm, my);
+        ctx.moveTo(mx, my - gap - arm); ctx.lineTo(mx, my - gap);
+        ctx.moveTo(mx, my + gap); ctx.lineTo(mx, my + gap + arm);
+        ctx.stroke();
+        ctx.fillStyle = wDef.accent;
+        ctx.fillRect(mx - 1, my - 1, 2, 2);
+      }
 
       // Subtle beat-sync converging geometric pulse (shows exact On-Beat Crit window!)
       const beatDist = 1.0 - (this.beatPhase % 1);

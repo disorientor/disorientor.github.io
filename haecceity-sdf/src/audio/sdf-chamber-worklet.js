@@ -218,7 +218,7 @@ class WeaponFoley {
     v.p1 = 0;
     v.rng = ((paramByte * 0x9e3779b1) ^ 0x5a3ca5) >>> 0;
     v.pan = (this.cursor & 1) ? 0.12 : -0.12;
-    v.dur = v.weapon === 7 ? 0.34 : (v.weapon === 2 ? 0.18 : 0.10);
+    v.dur = v.weapon === 7 ? 0.34 : (v.weapon === 2 ? (v.alt ? 0.16 : 0.38) : 0.10);
   }
 
   setBeam(mode, progress = 0) {
@@ -246,7 +246,29 @@ class WeaponFoley {
       const atk = Math.min(1.0, v.age / 0.0012);
       let s = 0;
 
-      if (v.weapon === 2 || v.weapon === 7) {
+      if (v.weapon === 2 && !v.alt) {
+        // 12-Gauge Shotgun BOOM (0.00-0.19s) + Metallic CHICK-CHACK pump-action rack (0.21-0.36s)!
+        let sig = 0;
+        if (v.age < 0.20) {
+          const ub = v.age / 0.20;
+          const f = 145 * Math.exp(-ub * 11.0) + 34;
+          v.p1 = (v.p1 + f * dt) % 1;
+          const subBoom = Math.sin(TAU * v.p1) * Math.exp(-ub * 6.5) * 0.72;
+          const crack = v.svf.process(noise, 1800 + (1 - ub) * 4800, 0.9, this.sr).low * Math.exp(-ub * 13.0) * 0.62;
+          sig = (subBoom + crack) * atk * 0.56;
+        } else if (v.age >= 0.21 && v.age < 0.265) {
+          // "CHICK" — pump slide pulled back
+          const uc = (v.age - 0.21) / 0.055;
+          const clack = v.svf.process(noise, 3400, 3.2, this.sr).band;
+          sig = clack * Math.sin(Math.PI * uc) * Math.exp(-uc * 3.5) * 0.34;
+        } else if (v.age >= 0.285 && v.age < 0.355) {
+          // "CHACK" — pump slide slammed forward into battery
+          const ud = (v.age - 0.285) / 0.070;
+          const clack = v.svf.process(noise, 2400, 3.5, this.sr).band;
+          sig = clack * Math.sin(Math.PI * ud) * Math.exp(-ud * 4.2) * 0.40;
+        }
+        s = sig;
+      } else if (v.weapon === 2 || v.weapon === 7) {
         const f = (v.weapon === 7 ? 95 : 130) * Math.exp(-u * 8.0) + 28;
         v.p1 = (v.p1 + f * dt) % 1;
         const shapedN = v.svf.process(noise, 1400 + (1 - u) * 2400, 1.1, this.sr).low;

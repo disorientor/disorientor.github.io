@@ -9,10 +9,10 @@
  */
 
 export const WEAPON_DEFS = {
-  mutate:  { idx: 1, code: '01:MUT', name: 'TRANS-FORK',    twoWord: 'MORPH VOICE',   color: '#3ad8e8', rgb: [0.23, 0.85, 0.91], accent: '#96f7be', accentRgb: [0.59, 0.97, 0.75], recoil: 0.95 },
-  carve:   { idx: 2, code: '02:SUB', name: 'BORE-LANCE',    twoWord: 'CARVE FILTER',  color: '#ff5436', rgb: [1.00, 0.33, 0.21], accent: '#ffba52', accentRgb: [1.00, 0.73, 0.32], recoil: 1.45 },
-  stretch: { idx: 3, code: '03:±P',  name: 'CALIPER-BEAM',  twoWord: 'STRETCH PITCH', color: '#ece535', rgb: [0.93, 0.90, 0.21], accent: '#ffffff', accentRgb: [1.00, 1.00, 1.00], recoil: 0.60 },
-  warp:    { idx: 4, code: '04:WRP', name: 'TORSION-COIL',  twoWord: 'WARP FX',       color: '#b47cff', rgb: [0.71, 0.49, 1.00], accent: '#3ad8e8', accentRgb: [0.23, 0.85, 0.91], recoil: 1.12 },
+  mutate:  { idx: 1, code: '01:MUT', name: 'STEP-LASER',    twoWord: 'STEP LASER',    color: '#3ad8e8', rgb: [0.23, 0.85, 0.91], accent: '#96f7be', accentRgb: [0.59, 0.97, 0.75], recoil: 0.95 },
+  carve:   { idx: 2, code: '02:SUB', name: 'BREAK-SHOTGUN', twoWord: 'BREAK SHOTGUN', color: '#ff5436', rgb: [1.00, 0.33, 0.21], accent: '#ffba52', accentRgb: [1.00, 0.73, 0.32], recoil: 1.55 },
+  stretch: { idx: 3, code: '03:±P',  name: 'GRAVITY-GRAB',  twoWord: 'GRAVITY GRAB',  color: '#ece535', rgb: [0.93, 0.90, 0.21], accent: '#ffffff', accentRgb: [1.00, 1.00, 1.00], recoil: 0.65 },
+  warp:    { idx: 4, code: '04:WRP', name: 'BLACK-HOLE',    twoWord: 'BLACK HOLE',    color: '#b47cff', rgb: [0.71, 0.49, 1.00], accent: '#3ad8e8', accentRgb: [0.23, 0.85, 0.91], recoil: 1.25 },
   xor:     { idx: 5, code: '05:XOR', name: 'ALU-SCATTER',   twoWord: 'BIT GLITCH',    color: '#a8ff3e', rgb: [0.66, 1.00, 0.24], accent: '#ff48c4', accentRgb: [1.00, 0.28, 0.77], recoil: 1.35 },
   nop:     { idx: 6, code: '06:NUL', name: 'EXCISION-RAIL', twoWord: 'ERASE NODE',    color: '#e4eeeb', rgb: [0.89, 0.93, 0.92], accent: '#ff5436', accentRgb: [1.00, 0.33, 0.21], recoil: 1.22 },
 };
@@ -275,6 +275,87 @@ export class FpsWeaponSystem {
           size: 4.5,
         });
       }
+    }
+  }
+
+  /**
+   * Breakcore Shotgun multi-pellet blast + brass shell ejection across 3D step pillars or architecture!
+   */
+  fireShotgunBlast(centerPos, pelletPositions = [], camBasis = null) {
+    this.fire('carve', centerPos, { alt: false });
+    this.recoil = 1.65;
+    this.muzzleFlash = 1.0;
+
+    // Eject 2 tumbling red/brass 12-gauge shells out the right side of the receiver!
+    if (camBasis && camBasis.ro && camBasis.right && camBasis.up && camBasis.forward) {
+      for (let s = 0; s < 2; s++) {
+        const origin = [
+          camBasis.ro[0] + camBasis.forward[0] * 0.72 + camBasis.right[0] * 0.34 - camBasis.up[0] * 0.18,
+          camBasis.ro[1] + camBasis.forward[1] * 0.72 + camBasis.right[1] * 0.34 - camBasis.up[1] * 0.18,
+          camBasis.ro[2] + camBasis.forward[2] * 0.72 + camBasis.right[2] * 0.34 - camBasis.up[2] * 0.18,
+        ];
+        this.particles3D.push({
+          pos: origin,
+          target: origin,
+          vel: [
+            camBasis.right[0] * (2.6 + s * 0.8) + camBasis.up[0] * (1.8 + s * 0.4),
+            camBasis.right[1] * (2.6 + s * 0.8) + camBasis.up[1] * (1.8 + s * 0.4),
+            camBasis.right[2] * (2.6 + s * 0.8) + camBasis.up[2] * (1.8 + s * 0.4),
+          ],
+          gravity: -7.8,
+          age: 0,
+          dur: 0.58 + s * 0.12,
+          color: s === 0 ? '#ff3b30' : '#ffba52',
+          shape: 'voxel',
+          size: 6.5,
+        });
+      }
+    }
+
+    const targets = pelletPositions.length > 0 ? pelletPositions : (centerPos ? [centerPos] : []);
+    for (const pos of targets) {
+      if (!pos) continue;
+      this.rings3D.push({ pos: [...pos], age: 0, dur: 0.42, style: 'hex', color: '#ffba52', maxR: 54 });
+      for (let i = 0; i < 6; i++) {
+        this.particles3D.push({
+          pos: [...pos],
+          target: [...pos],
+          vel: [(Math.random() - 0.5) * 6.5, 1.4 + Math.random() * 3.4, (Math.random() - 0.5) * 6.5],
+          gravity: -5.2,
+          age: 0,
+          dur: 0.36 + Math.random() * 0.22,
+          color: i % 2 === 0 ? '#ff5436' : '#ffba52',
+          shape: 'square',
+          size: 4.5,
+        });
+      }
+    }
+  }
+
+  /**
+   * Black-Hole Freeze Grenade implosion vortex!
+   */
+  fireBlackHole(hitPos3D) {
+    this.fire('warp', hitPos3D, { alt: false });
+    if (!hitPos3D) return;
+    this.rings3D.push({ pos: [...hitPos3D], age: 0, dur: 1.35, style: 'implode', color: '#b47cff', maxR: 120 });
+    this.rings3D.push({ pos: [...hitPos3D], age: 0, dur: 1.25, style: 'spiral', color: '#3ad8e8', maxR: 96 });
+    for (let i = 0; i < 28; i++) {
+      const ox = (Math.random() - 0.5) * 3.2;
+      const oy = (Math.random() - 0.5) * 2.4;
+      const oz = (Math.random() - 0.5) * 3.2;
+      this.particles3D.push({
+        pos: [hitPos3D[0] + ox, hitPos3D[1] + oy, hitPos3D[2] + oz],
+        target: [...hitPos3D],
+        vel: [0, 0, 0],
+        implode: true,
+        gravity: 0,
+        age: 0,
+        dur: 0.9 + Math.random() * 0.55,
+        color: i % 3 === 0 ? '#ffffff' : (i % 2 === 0 ? '#b47cff' : '#3ad8e8'),
+        shape: 'diamond',
+        size: 4.2,
+      });
     }
   }
 

@@ -1066,3 +1066,98 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Next-Level Features: Drag-and-Drop Audio Overlay, Live Sample/Mic Pill & Clip Rec States */
+.hud-pill-btn.is-rec-live {
+  background: rgba(255, 56, 72, 0.24);
+  border-color: #ff4858;
+  color: #fff;
+  box-shadow: 0 0 12px rgba(255, 56, 72, 0.45);
+}
+
+.sample-hud-pill {
+  position: fixed;
+  top: 52px;
+  left: 14px;
+  z-index: 32;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: rgba(6, 11, 18, 0.88);
+  border: 1px solid rgba(168, 255, 62, 0.65);
+  box-shadow: 0 0 14px rgba(168, 255, 62, 0.22);
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: #a8ff3e;
+  backdrop-filter: blur(6px);
+}
+
+.sample-hud-pill.is-visible {
+  display: flex;
+}
+
+.sample-hud-pill.is-muted {
+  border-color: rgba(228, 238, 235, 0.3);
+  color: rgba(228, 238, 235, 0.55);
+  box-shadow: none;
+}
+
+.sample-pill-btn {
+  font-family: inherit;
+  font-size: 9px;
+  padding: 2px 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(228, 238, 235, 0.25);
+  color: #e4eeeb;
+  cursor: pointer;
+}
+
+.sample-pill-btn:hover {
+  border-color: #a8ff3e;
+  color: #a8ff3e;
+}
+
+.sample-pill-del:hover {
+  border-color: #ff5436;
+  color: #ff5436;
+}
+
+.drop-audio-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(4, 7, 11, 0.82);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.drop-audio-overlay.is-visible {
+  display: flex;
+}
+
+.drop-audio-box {
+  padding: 32px 40px;
+  border: 2px dashed #3ad8e8;
+  background: rgba(8, 16, 24, 0.94);
+  box-shadow: 0 0 36px rgba(58, 216, 232, 0.28);
+  text-align: center;
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+}
+
+.drop-audio-title {
+  font-size: 16px;
+  letter-spacing: 0.12em;
+  color: #3ad8e8;
+  margin-bottom: 8px;
+}
+
+.drop-audio-sub {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: #e4eeeb;
+}

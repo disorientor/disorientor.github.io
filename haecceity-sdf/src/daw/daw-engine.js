@@ -21,6 +21,7 @@ import {
   KICK_RECIPE_NAMES,
   PSYCHO_MODELS,
   computeCameraBasis,
+  evaluateSDF,
   hexToTape,
   morphTapes,
   tapeToHex,
@@ -28,6 +29,7 @@ import {
 
 export const SCENE_SLOTS = 8;
 export const STEP_COUNT = 16;
+export const STEP_RING_ARC = 2.15; // ~123° spacious monolith arc (~42cm spacing between pillars — zero clumping!)
 export const MAX_TOTEMS = 4;
 export const TOTEM_NAMES = ['SUB DRONE', 'EUCLID BELL', 'ACID PULSE', 'SHIMMER'];
 const STORAGE_KEY = 'haecceity_sdf_studio_set_v3';
@@ -69,6 +71,226 @@ export const SOUND_SOURCES = [
   { id: 'unstable', label: 'SYNTH', color: '#c47cff', rgb: [0.77, 0.49, 1.00], offset: [ 3.2, 1.65, -2.2] },
   { id: 'fx',       label: 'FX',    color: '#ece535', rgb: [0.93, 0.90, 0.21], offset: [ 4.0, 2.25,  0.5] },
   { id: 'chamber',  label: 'ROOM',  color: '#62f7c8', rgb: [0.38, 0.97, 0.78], offset: [ 0.0, 2.95, -3.4] },
+];
+
+// 6 Beat-Quantized Amen Break Fragments for Weapon 2 (BREAK SHOTGUN)
+// Built specifically for Haecceity's Kit 10 (AMEN VAULT):
+//   slot 0: Break Kick   slot 1: Main Snare   slot 2: Ghost Snare   slot 3: Closed Hat/Ride
+//   slot 4: Open Ride    slot 5: Metal Perc   slot 6: Break Tom     slot 7: Amen Crash
+function parseAmenRow(str) {
+  const out = new Array(STEP_COUNT).fill(0);
+  for (let i = 0; i < STEP_COUNT && i < str.length; i++) {
+    const ch = str[i];
+    if (ch === 'X') out[i] = 1.0;
+    else if (ch === 'x') out[i] = 0.86;
+    else if (ch === 'm') out[i] = 0.62;
+    else if (ch === 'g') out[i] = 0.36;
+  }
+  return out;
+}
+
+function parseAmenKick(str) {
+  const out = new Array(STEP_COUNT).fill(0);
+  for (let i = 0; i < STEP_COUNT && i < str.length; i++) {
+    const ch = str[i];
+    if (ch === 'X') out[i] = 2;
+    else if (ch === 'x' || ch === 'm') out[i] = 1;
+  }
+  return out;
+}
+
+function makeAmenFragment(def) {
+  return {
+    id: def.id,
+    name: def.name,
+    kitIndex: def.kitIndex ?? 10,
+    pitchShift: def.pitchShift ?? 0,
+    idm: {
+      model: def.idmModel ?? 5,
+      alt: def.idmAlt ?? 1,
+      wet: def.idmWet ?? 0.96,
+      amount: def.idmAmount ?? 0.94,
+      p0: def.p0 ?? 0.90,  // Roll chance (triggers breaks=[3,4,5,6,8,12])
+      p1: def.p1 ?? 0.92,  // Roll density
+      p2: def.p2 ?? 0.15,  // Roll every bar
+      p3: def.p3 ?? 0.62,  // Roll dynamics
+      p4: def.p4 ?? 0.72,  // Ghost notes
+      p5: def.p5 ?? 0.64,  // Body pitch-locks
+      p6: def.p6 ?? 0.56,  // Body decay choke
+      p7: def.p7 ?? 0.74,  // Hit brightness
+      p8: def.p8 ?? 0.76,  // Stereo comb tail
+      p9: def.p9 ?? 0.76,  // Cut division
+      p10: def.p10 ?? 0.86, // Cut chance
+      p11: def.p11 ?? 0.72, // Cut reverse probability
+      p12: def.p12 ?? 0.64, // Lag variation
+      p13: def.p13 ?? 0.14, // Keep hocket mutes tight so burst stays dense
+      p16: def.p16 ?? 0.22, // Tight gap
+      p18: def.p18 ?? 0.80, // Cut accelerate
+      p19: def.p19 ?? 0.55, // Accent protect on downbeats
+      p20: 0.0,             // Zero weave suppression — edits hit immediately!
+    },
+    kick: parseAmenKick(def.kick),
+    drums: [
+      parseAmenRow(def.s0 || '................'),
+      parseAmenRow(def.s1 || '................'),
+      parseAmenRow(def.s2 || '................'),
+      parseAmenRow(def.s3 || '................'),
+      parseAmenRow(def.s4 || '................'),
+      parseAmenRow(def.s5 || '................'),
+      parseAmenRow(def.s6 || '................'),
+      parseAmenRow(def.s7 || '................'),
+    ],
+  };
+}
+
+export const AMEN_BREAK_FRAGMENTS = [
+  makeAmenFragment({
+    id: 'amen_vault_classic',
+    name: 'AMEN VAULT',
+    kitIndex: 10,
+    pitchShift: 0,
+    idmModel: 5,
+    idmAlt: 1,
+    idmWet: 0.96,
+    idmAmount: 0.92,
+    p5: 0.42,
+    p10: 0.78,
+    p11: 0.58,
+    // Exact Gregory Coleman Bar 1: K . K . | S . . g | . g K K | S . . g + 8th-note ride
+    kick: 'X.x.......xx....',
+    s0:   'X.m.......xx....',
+    s1:   '....X..g.g..X..g',
+    s2:   '.......m.g.....m',
+    s3:   'x.x.x.x.x.x.x.x.',
+    s4:   '..m...m...m...X.',
+    s5:   '..........g...m.',
+    s6:   '............g...',
+    s7:   'X...............',
+  }),
+  makeAmenFragment({
+    id: 'amen_razor_chop',
+    name: 'AMEN RAZOR',
+    kitIndex: 10,
+    pitchShift: 2,
+    idmModel: 5,
+    idmAlt: 1,
+    idmWet: 0.98,
+    idmAmount: 0.96,
+    p0: 0.95,
+    p1: 0.96,
+    p5: 0.68,
+    p10: 0.92,
+    p11: 0.76,
+    p18: 0.88,
+    kick: 'X.x.......XX....',
+    s0:   'X.m.......XX....',
+    s1:   '....X..g.X..X.gX',
+    s2:   '..g...m.g..g..m.',
+    s3:   'xmxxmxxmxxmxxmxx',
+    s4:   '..m.....m....X..',
+    s5:   '.....g......m..g',
+    s6:   '.......m.......m',
+    s7:   'X.......m.......',
+  }),
+  makeAmenFragment({
+    id: 'amen_bar4_crash',
+    name: 'AMEN CRASH',
+    kitIndex: 10,
+    pitchShift: 1,
+    idmModel: 5,
+    idmAlt: 1,
+    idmWet: 0.95,
+    idmAmount: 0.90,
+    p5: 0.52,
+    p10: 0.82,
+    p11: 0.68,
+    // Exact Bar 4: . g K K | S . . g | . g K+CRASH . | . . S .
+    kick: '..xx......x.....',
+    s0:   '..xx......x.....',
+    s1:   '....X..g......X.',
+    s2:   '.g.....m.g.....m',
+    s3:   'x.x.x.x.x...x.x.',
+    s4:   '..m...m.....X.m.',
+    s5:   '..........m.....',
+    s6:   '................',
+    s7:   '..........X.....',
+  }),
+  makeAmenFragment({
+    id: 'amen_gabber_chop',
+    name: 'TRAMEN CHOP',
+    kitIndex: 6, // Gabber / Hardcore Chop
+    pitchShift: 3,
+    idmModel: 5,
+    idmAlt: 1,
+    idmWet: 0.98,
+    idmAmount: 0.98,
+    p0: 0.96,
+    p1: 0.98,
+    p5: 0.76,
+    p8: 0.84,
+    p10: 0.94,
+    p11: 0.80,
+    p18: 0.92,
+    kick: 'X..x......XX....',
+    s0:   'X..x......XX....',
+    s1:   '....X..g.g..X.mX',
+    s2:   '..m....m..m....X',
+    s3:   'xxxxxxxxxxxxxxxx',
+    s4:   'X...m...X...m...',
+    s5:   '......m.......m.',
+    s6:   'X.........m.....',
+    s7:   'X.......X.......',
+  }),
+  makeAmenFragment({
+    id: 'amen_lift_shaft',
+    name: 'LIFT SHAFT AMEN',
+    kitIndex: 10,
+    pitchShift: -2,
+    idmModel: 4, // Hyper-cut / ghost mode
+    idmAlt: 1,
+    idmWet: 0.96,
+    idmAmount: 0.94,
+    p4: 0.85,
+    p5: 0.72,
+    p8: 0.88,
+    p10: 0.90,
+    p11: 0.78,
+    // Exact Bar 3 syncopated delayed snare on step 14
+    kick: 'X.x.......x.....',
+    s0:   'X.m.......x.....',
+    s1:   '....X..g......X.',
+    s2:   '.......m.g.....m',
+    s3:   'xmxmxmxmxmxmxmxm',
+    s4:   '..m...m...m...X.',
+    s5:   '....g.......m...',
+    s6:   '............g...',
+    s7:   'X...............',
+  }),
+  makeAmenFragment({
+    id: 'amen_surgical_rush',
+    name: 'SURGICAL AMEN',
+    kitIndex: 4, // Surgical Blades (tight hyper-crisp breakcore chops)
+    pitchShift: 4,
+    idmModel: 5,
+    idmAlt: 1,
+    idmWet: 0.98,
+    idmAmount: 0.96,
+    p0: 0.96,
+    p1: 0.98,
+    p5: 0.82,
+    p10: 0.95,
+    p11: 0.82,
+    p18: 0.94,
+    kick: 'X.x.......XX....',
+    s0:   'X.m.......XX....',
+    s1:   '....X.gX..X.XXgX',
+    s2:   '..g..m..g..m..m.',
+    s3:   'xxxxxxxxxxxxxxxx',
+    s4:   '..m...X...m...X.',
+    s5:   '....g...m...g...',
+    s6:   '............m...',
+    s7:   'X.......X.......',
+  }),
 ];
 
 function clamp(v, lo, hi) {
@@ -138,10 +360,18 @@ export class DawEngine {
     this.soundOverrides = makeDefaultOverrides();
     this.lastEffectiveFrame = null;
 
-    // 3D Sound Source visibility & live Inspector focus
+    // 3D Sound Source visibility, Gravity-Grab physics & live Inspector focus
     this.showSoundNodes = true;
     this.selectedSourceId = 'kick';
     this.hoveredSourceId = null;
+    this.soundNodePhys = SOUND_SOURCES.map(() => ({
+      offset: [0, 0, 0],
+      vel: [0, 0, 0],
+      grabbed: false,
+      thrown: false,
+      doppler: 0,
+    }));
+    this.grabbedNodeIdx = -1;
 
     // Per-cell user pattern overrides across all 9 lanes
     this.stepOverrides = {};
@@ -161,7 +391,8 @@ export class DawEngine {
       active: false,
       origin: [0, -1.5625, 0],
       yaw: 0,
-      radius: 3.15,
+      radius: 2.95,
+      hoveredStep: -1,
     };
 
     // Spatial DAW #2: 3D Automation Path Looper
@@ -193,6 +424,21 @@ export class DawEngine {
       mix: 0,
       active: false,
     };
+
+    // Weapon 2 (BREAK SHOTGUN): Beat-quantized BPM-synced Amen Break replacement burst
+    this.amenBurst = {
+      state: 'idle', // 'idle' | 'queued' | 'active'
+      fragmentIdx: -1,
+      fragment: null,
+      targetKind: null, // 'soundSource' | 'stepPillar' | 'architecture' | 'enemy' | 'sampleOrb' | 'totem'
+      targetId: null,
+      targetLabel: '',
+      stepsTotal: 8,
+      stepsRemaining: 0,
+      stepOffset: 0,
+    };
+    this._amenFragCursor = -1;
+    this._audioClockActive = false;
 
     // Pre-allocated uniform buffers for WebGL2 renderer
     this.stepRingOriginVec = new Float32Array(4); // (x, floorH, z, active)
@@ -327,11 +573,141 @@ export class DawEngine {
   getSoundNodeWorldPos(idx, sectorOrigin = [0, 0, 0], floorH = -1.5625) {
     const def = SOUND_SOURCES[idx];
     if (!def) return [0, 0, 0];
+    const dyn = this.soundNodePhys?.[idx]?.offset || [0, 0, 0];
     return [
-      sectorOrigin[0] + def.offset[0],
-      floorH + def.offset[1],
-      sectorOrigin[2] + def.offset[2],
+      sectorOrigin[0] + def.offset[0] + dyn[0],
+      floorH + def.offset[1] + dyn[1],
+      sectorOrigin[2] + def.offset[2] + dyn[2],
     ];
+  }
+
+  grabSoundNode(idx) {
+    if (idx < 0 || idx >= SOUND_SOURCES.length) return false;
+    this.releaseGrabbedNode(null, 0);
+    const p = this.soundNodePhys[idx];
+    p.grabbed = true;
+    p.thrown = false;
+    p.vel = [0, 0, 0];
+    this.grabbedNodeIdx = idx;
+    this.selectedSourceId = SOUND_SOURCES[idx].id;
+    return true;
+  }
+
+  releaseGrabbedNode(cam = null, throwSpeed = 0) {
+    if (this.grabbedNodeIdx < 0) return null;
+    const idx = this.grabbedNodeIdx;
+    const p = this.soundNodePhys[idx];
+    this.grabbedNodeIdx = -1;
+    p.grabbed = false;
+    if (cam && throwSpeed > 0.5) {
+      const basis = computeCameraBasis(cam);
+      p.vel = [
+        basis.forward[0] * throwSpeed,
+        basis.forward[1] * throwSpeed + 2.2,
+        basis.forward[2] * throwSpeed,
+      ];
+      p.thrown = true;
+    } else {
+      p.thrown = true;
+    }
+    return { index: idx, source: SOUND_SOURCES[idx] };
+  }
+
+  stepSoundNodePhysics(dt, cam, tape, sectorOrigin = [0, 0, 0], floorH = -1.5625, { onImpact = null } = {}) {
+    let maxDoppler = 0;
+    const basis = cam ? computeCameraBasis(cam) : null;
+
+    for (let i = 0; i < SOUND_SOURCES.length; i++) {
+      const p = this.soundNodePhys[i];
+      const def = SOUND_SOURCES[i];
+      const baseX = sectorOrigin[0] + def.offset[0];
+      const baseY = floorH + def.offset[1];
+      const baseZ = sectorOrigin[2] + def.offset[2];
+
+      if (p.grabbed && basis) {
+        const holdDist = 2.45;
+        const tx = basis.ro[0] + basis.forward[0] * holdDist;
+        const ty = Math.max(floorH + 0.55, basis.ro[1] + basis.forward[1] * holdDist);
+        const tz = basis.ro[2] + basis.forward[2] * holdDist;
+        const targetOx = tx - baseX;
+        const targetOy = ty - baseY;
+        const targetOz = tz - baseZ;
+        const k = Math.min(1, dt * 16.0);
+        const prevOx = p.offset[0], prevOy = p.offset[1], prevOz = p.offset[2];
+        p.offset[0] += (targetOx - p.offset[0]) * k;
+        p.offset[1] += (targetOy - p.offset[1]) * k;
+        p.offset[2] += (targetOz - p.offset[2]) * k;
+        p.vel[0] = (p.offset[0] - prevOx) / Math.max(0.004, dt);
+        p.vel[1] = (p.offset[1] - prevOy) / Math.max(0.004, dt);
+        p.vel[2] = (p.offset[2] - prevOz) / Math.max(0.004, dt);
+        p.doppler = clamp((p.offset[1] * 0.25), -1, 1);
+        maxDoppler = Math.abs(p.doppler) > Math.abs(maxDoppler) ? p.doppler : maxDoppler;
+        continue;
+      }
+
+      if (p.thrown) {
+        p.vel[1] -= 7.4 * dt; // physical gravity arc!
+        p.offset[0] += p.vel[0] * dt;
+        p.offset[1] += p.vel[1] * dt;
+        p.offset[2] += p.vel[2] * dt;
+
+        const wx = baseX + p.offset[0];
+        const wy = baseY + p.offset[1];
+        const wz = baseZ + p.offset[2];
+        const speed = Math.hypot(p.vel[0], p.vel[1], p.vel[2]);
+
+        // Live radial Doppler shift relative to camera!
+        if (basis && speed > 0.4) {
+          const rx = wx - basis.ro[0];
+          const ry = wy - basis.ro[1];
+          const rz = wz - basis.ro[2];
+          const rLen = Math.hypot(rx, ry, rz) || 1;
+          const radialVel = (p.vel[0] * rx + p.vel[1] * ry + p.vel[2] * rz) / rLen;
+          p.doppler = clamp(-radialVel * 0.11, -1.0, 1.0);
+          if (Math.abs(p.doppler) > Math.abs(maxDoppler)) maxDoppler = p.doppler;
+        }
+
+        // Floor or SDF wall collision bounce + audio impact burst!
+        let collided = false;
+        if (wy < floorH + 0.48) {
+          p.offset[1] = (floorH + 0.48) - baseY;
+          p.vel[1] = Math.abs(p.vel[1]) * 0.52;
+          p.vel[0] *= 0.72;
+          p.vel[2] *= 0.72;
+          collided = speed > 2.2;
+        } else if (tape) {
+          const sdf = evaluateSDF(tape, wx, wy, wz, sectorOrigin);
+          if (sdf.d < 0.42 && speed > 1.8) {
+            p.vel[0] = -p.vel[0] * 0.55;
+            p.vel[1] = Math.abs(p.vel[1]) * 0.45 + 1.2;
+            p.vel[2] = -p.vel[2] * 0.55;
+            collided = true;
+          }
+        }
+
+        if (collided && onImpact) {
+          onImpact({ index: i, source: def, pos: [wx, wy, wz], speed });
+        }
+
+        // Gentle spring-return once momentum dies down or out of sector range
+        const offDist = Math.hypot(p.offset[0], p.offset[1], p.offset[2]);
+        if (speed < 1.1 || offDist > 12.0) {
+          p.thrown = false;
+        }
+      } else {
+        // Elastic return toward anchor so thrown orbs gracefully rejoin the room
+        const ret = Math.exp(-dt * 2.2);
+        p.offset[0] *= ret;
+        p.offset[1] *= ret;
+        p.offset[2] *= ret;
+        p.vel[0] *= 0.8;
+        p.vel[1] *= 0.8;
+        p.vel[2] *= 0.8;
+        p.doppler *= ret;
+      }
+    }
+
+    return { maxDoppler };
   }
 
   pickSoundNodeAtNdc(cam, ndcX, ndcY, aspect, sectorOrigin = [0, 0, 0], floorH = -1.5625) {
@@ -395,11 +771,16 @@ export class DawEngine {
       this.soundNodesPosArr[o + 3] = 0.44; // base radius
 
       const ch = this.mixer[src.id];
-      const isMuted = ch ? (ch.mute || (anySolo && !ch.solo)) : false;
-      const peakVal = clamp(Number(peaks[src.id]) || 0, 0, 1.4);
+      const ab = this.amenBurst;
+      const isAmenTarget = ab && ab.state !== 'idle' && ab.targetKind === 'soundSource' && ab.targetId === src.id;
+      const isMuted = isAmenTarget ? false : (ch ? (ch.mute || (anySolo && !ch.solo)) : false);
+      const basePeak = clamp(Number(peaks[src.id]) || 0, 0, 1.4);
+      const peakVal = isAmenTarget && ab.state === 'active'
+        ? Math.max(0.95, clamp(Number(peaks.drum) || 0, 0, 1.4))
+        : basePeak;
       this.soundNodesStateArr[o] = isMuted ? 0 : peakVal;
       this.soundNodesStateArr[o + 1] = isMuted ? 1.0 : 0.0;
-      this.soundNodesStateArr[o + 2] = (this.hoveredSourceId === src.id || this.selectedSourceId === src.id) ? 1.0 : 0.0;
+      this.soundNodesStateArr[o + 2] = (this.hoveredSourceId === src.id || this.selectedSourceId === src.id || isAmenTarget) ? 1.0 : 0.0;
       this.soundNodesStateArr[o + 3] = ch?.solo ? 1.0 : 0.0;
     }
   }
@@ -868,7 +1249,7 @@ export class DawEngine {
       if (anySolo && !ch.solo) return 0;
       return ch.gain;
     };
-    return {
+    const gains = {
       haecceity: {
         kickGain: eff(this.mixer.kick),
         drumGain: eff(this.mixer.drum),
@@ -880,6 +1261,144 @@ export class DawEngine {
       },
       fxScale: eff(this.mixer.fx),
     };
+
+    // During an active beat-quantized Break Shotgun burst:
+    // Drive Haecceity's native DrumVoice + IdmUnit (model 5, alt 1 breakcore chopper) at full punch
+    // while cleanly ducking/replacing whatever target was shot, then restore on the beat!
+    const ab = this.amenBurst;
+    if (ab && ab.state === 'active') {
+      gains.haecceity.drumGain = Math.max(gains.haecceity.drumGain, 0.96);
+      gains.haecceity.idmGain = Math.max(gains.haecceity.idmGain, 1.08);
+      if (ab.targetKind === 'soundSource') {
+        if (ab.targetId === 'unstable') gains.haecceity.unstableGain = 0;
+        else if (ab.targetId === 'kick') gains.haecceity.kickGain = 0;
+        else if (ab.targetId === 'idm') {
+          gains.haecceity.idmGain = 1.16;
+          gains.haecceity.unstableGain *= 0.45;
+        } else if (ab.targetId === 'chamber') gains.chamber.chamberGain = 0.02;
+        else if (ab.targetId === 'fx') gains.fxScale = 0;
+        else if (ab.targetId === 'drum') {
+          gains.haecceity.drumGain = 1.06;
+          gains.haecceity.idmGain = 1.15;
+        }
+      } else if (ab.targetKind === 'architecture' || ab.targetKind === 'enemy' || ab.targetKind === 'totem') {
+        gains.haecceity.unstableGain *= 0.35;
+        gains.chamber.chamberGain *= 0.25;
+      } else if (ab.targetKind === 'stepPillar') {
+        gains.haecceity.drumGain = Math.max(gains.haecceity.drumGain, 1.04);
+        gains.haecceity.idmGain = Math.max(gains.haecceity.idmGain, 1.14);
+      }
+    }
+
+    return gains;
+  }
+
+  /**
+   * Weapon 2 (BREAK SHOTGUN): Queue or engage a BPM-synced, beat-quantized Amen Break fragment
+   * burst that temporarily replaces whatever target was shot, then cleanly snaps back on the beat.
+   *
+   * Audio clock alignment note: `this.currentStep` represents the 16th-note step that JUST fired,
+   * so `(this.currentStep % 4) === 3` means the very next 16th-note step IS a beat downbeat (0,4,8,12).
+   */
+  triggerAmenShotgunBurst({
+    targetKind = 'architecture',
+    targetId = null,
+    targetLabel = 'TARGET',
+    durationSteps = 8,
+    playing = true,
+  } = {}) {
+    const beatsAligned = Math.max(4, Math.round((Number(durationSteps) || 8) / 4) * 4);
+    this._amenFragCursor = (this._amenFragCursor + 1) % AMEN_BREAK_FRAGMENTS.length;
+    const frag = AMEN_BREAK_FRAGMENTS[this._amenFragCursor];
+    const stepOffset = targetKind === 'stepPillar' && typeof targetId === 'number'
+      ? (Math.floor(((targetId % STEP_COUNT) + STEP_COUNT) % STEP_COUNT / 4) * 4)
+      : ((this._amenFragCursor * 4) % STEP_COUNT);
+
+    const ab = this.amenBurst;
+    ab.fragmentIdx = this._amenFragCursor;
+    ab.fragment = frag;
+    ab.targetKind = targetKind;
+    ab.targetId = targetId;
+    ab.targetLabel = String(targetLabel || 'TARGET').toUpperCase();
+    ab.stepOffset = stepOffset;
+
+    if (!playing) {
+      ab.state = 'idle';
+      ab.stepsTotal = beatsAligned;
+      ab.stepsRemaining = 0;
+      return {
+        state: 'idle',
+        fragment: frag,
+        targetKind: ab.targetKind,
+        targetId: ab.targetId,
+        targetLabel: ab.targetLabel,
+        beats: beatsAligned / 4,
+        stepsUntilBeat: 0,
+      };
+    }
+
+    const stepInBeat = ((this.currentStep % 4) + 4) % 4;
+    const stepsUntilBeat = stepInBeat === 3 ? 0 : (3 - stepInBeat);
+
+    if (ab.state === 'active') {
+      // Already mid-burst: swap fragment/target immediately and align release cleanly to a beat boundary!
+      const remToBeatEnd = 3 - stepInBeat;
+      const totalRem = remToBeatEnd === 0 ? beatsAligned : (remToBeatEnd + Math.max(4, beatsAligned - 4));
+      ab.stepsTotal = totalRem;
+      ab.stepsRemaining = totalRem;
+    } else if (stepInBeat === 3) {
+      // Next worklet step IS the exact beat downbeat — arm immediately so it fires on the beat!
+      ab.state = 'active';
+      ab.stepsTotal = beatsAligned;
+      ab.stepsRemaining = beatsAligned;
+    } else {
+      // Quantize cleanly to the next beat downbeat!
+      ab.state = 'queued';
+      ab.stepsTotal = beatsAligned;
+      ab.stepsRemaining = beatsAligned;
+    }
+
+    return {
+      state: ab.state,
+      fragment: frag,
+      targetKind: ab.targetKind,
+      targetId: ab.targetId,
+      targetLabel: ab.targetLabel,
+      beats: Math.round(beatsAligned / 4),
+      stepsUntilBeat,
+    };
+  }
+
+  cancelAmenBurst() {
+    this.amenBurst.state = 'idle';
+    this.amenBurst.stepsRemaining = 0;
+    this.amenBurst.targetKind = null;
+    this.amenBurst.targetId = null;
+    this.amenBurst.targetLabel = '';
+  }
+
+  _advanceAmenBurstOnStep(stepIdx, onAmenBurstChange = null) {
+    const ab = this.amenBurst;
+    if (!ab || ab.state === 'idle') return null;
+    if (ab.state === 'queued') {
+      if ((((stepIdx % 4) + 4) % 4) === 3) {
+        ab.state = 'active';
+        ab.stepsRemaining = ab.stepsTotal;
+        if (onAmenBurstChange) onAmenBurstChange('started', ab);
+        return 'started';
+      }
+      return null;
+    }
+    if (ab.state === 'active') {
+      ab.stepsRemaining = Math.max(0, ab.stepsRemaining - 1);
+      if (ab.stepsRemaining <= 0) {
+        ab.state = 'idle';
+        if (onAmenBurstChange) onAmenBurstChange('ended', ab);
+        return 'ended';
+      }
+      return 'tick';
+    }
+    return null;
   }
 
   // =========================================================================
@@ -893,6 +1412,16 @@ export class DawEngine {
       arr[stepIdx] = eff > 0 ? 0 : 2;
     } else {
       arr[stepIdx] = eff > 0.05 ? 0 : 0.92;
+    }
+  }
+
+  setStepCell(laneId, stepIdx, val) {
+    const arr = this.stepOverrides[laneId];
+    if (!arr || stepIdx < 0 || stepIdx >= STEP_COUNT) return;
+    if (laneId === 'kick') {
+      arr[stepIdx] = val > 0 ? (val >= 2 ? 2 : 1) : 0;
+    } else {
+      arr[stepIdx] = clamp(Number(val) || 0, 0, 1.0);
     }
   }
 
@@ -1035,14 +1564,48 @@ export class DawEngine {
       }
     }
 
-    // Update 3D Step Pillar heights (weighted composite of active voices per step)
+    // Active Weapon 2 (BREAK SHOTGUN): engage Haecceity's native DrumVoice + IdmUnit (model 5, alt 1)
+    // breakcore chopper & Amen patterns (non-destructive: restores cleanly on the beat boundary!)
+    const ab = this.amenBurst;
+    if (ab && ab.state === 'active' && ab.fragment) {
+      const frag = ab.fragment;
+      const off = ab.stepOffset || 0;
+      out.kitIndex = frag.kitIndex ?? 10;
+      out.drumPitchShift = frag.pitchShift;
+      out.polymeterSkew = 0; // Lock strictly to 4/4 beat grid
+      out.chopScrew.wet = 0;
+      out.glitch.wet = ab.targetId === 'fx' ? 0 : Math.min(out.glitch.wet || 0, 0.14);
+      out.artifact.wet = ab.targetId === 'fx' ? 0 : Math.min(out.artifact.wet || 0, 0.12);
+      out.idm = { ...(out.idm || {}), ...frag.idm };
+      out.breakId = frag.id;
+      out.breakName = frag.name;
+
+      for (let s = 0; s < STEP_COUNT; s++) {
+        const fs = (s + off) % STEP_COUNT;
+        out.kickPattern[s] = frag.kick[fs] || 0;
+        this.effectivePattern.kick[s] = out.kickPattern[s];
+      }
+      for (const lane of PATTERN_LANES) {
+        if (lane.drumSlot < 0) continue;
+        const fRow = frag.drums[lane.drumSlot];
+        const row = out.drumPattern[lane.drumSlot];
+        for (let s = 0; s < STEP_COUNT; s++) {
+          const fs = (s + off) % STEP_COUNT;
+          const v = fRow ? (fRow[fs] || 0) : 0;
+          row[s] = v;
+          this.effectivePattern[lane.id][s] = v;
+        }
+      }
+    }
+
+    // Update 3D Step Pillar heights (compact, readable arcade-console bars that never block the room!)
     for (let s = 0; s < STEP_COUNT; s++) {
-      const k = (this.effectivePattern.kick[s] || 0) * 0.48;
-      const sn = (this.effectivePattern.snare[s] || 0) * 0.72;
-      const gh = (this.effectivePattern.ghost[s] || 0) * 0.35;
-      const ht = (this.effectivePattern.hat[s] || 0) * 0.30;
-      const pr = (this.effectivePattern.perc[s] || 0) * 0.42;
-      this.stepHeightsArr[s] = clamp(0.18 + Math.max(k, sn, gh, ht, pr) * 1.45, 0.18, 1.85);
+      const k = (this.effectivePattern.kick[s] || 0) * 0.42;
+      const sn = (this.effectivePattern.snare[s] || 0) * 0.65;
+      const gh = (this.effectivePattern.ghost[s] || 0) * 0.34;
+      const ht = (this.effectivePattern.hat[s] || 0) * 0.28;
+      const pr = (this.effectivePattern.perc[s] || 0) * 0.40;
+      this.stepHeightsArr[s] = clamp(0.18 + Math.max(k, sn, gh, ht, pr) * 0.92, 0.18, 1.15);
     }
 
     this.lastEffectiveFrame = out;
@@ -1106,26 +1669,76 @@ export class DawEngine {
   // =========================================================================
   // SPATIAL DAW #1: 3D 16-STEP SEQUENCER ARC
   // =========================================================================
-  toggleStepRing(cam, floorH = -1.5625) {
+  toggleStepRing(cam, floorH = -1.5625, { tape = null, sectorOrigin = null, pads = null } = {}) {
     this.stepRing.active = !this.stepRing.active;
+    this.stepRing.hoveredStep = -1;
     if (this.stepRing.active) {
       this.stepRing.origin = [cam.pos[0], floorH, cam.pos[2]];
       this.stepRing.yaw = cam.yaw || 0;
+      // Pick the widest clean unobstructed radius in [2.45..3.05] so pillars stay well-spaced & clear of walls!
+      let chosenR = 2.95;
+      if (tape) {
+        for (const candR of [2.95, 2.75, 2.55, 2.35]) {
+          let clear = true;
+          for (let s = 0; s < STEP_COUNT; s++) {
+            const u = s / (STEP_COUNT - 1);
+            const ang = this.stepRing.yaw + (u - 0.5) * STEP_RING_ARC;
+            const px = this.stepRing.origin[0] + Math.sin(ang) * candR;
+            const pz = this.stepRing.origin[2] - Math.cos(ang) * candR;
+            if (evaluateSDF(tape, px, floorH + 0.60, pz, sectorOrigin).d < 0.28) {
+              clear = false;
+              break;
+            }
+          }
+          if (clear) { chosenR = candR; break; }
+        }
+      }
+      this.stepRing.radius = chosenR;
+
+      // Guarantee zero overlap with Jump Pads on any random world seed!
+      if (Array.isArray(pads)) {
+        for (const pad of pads) {
+          let overlaps = false;
+          for (let s = 0; s < STEP_COUNT; s++) {
+            const [px, _py, pz] = this.getStepPillarPos(s);
+            if (Math.hypot(px - pad.x, pz - pad.z) < (pad.radius || 0.72) + 0.65) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) {
+            const side = pad.x >= 0 ? 1 : -1;
+            pad.x = (sectorOrigin ? sectorOrigin[0] : 0) + side * 4.4;
+            pad.z = (sectorOrigin ? sectorOrigin[2] : 0) + 1.2;
+          }
+        }
+      }
     }
     this.packUniforms();
     return this.stepRing.active;
   }
 
   getStepPillarPos(stepIdx) {
-    // 16 pillars arranged in a 220° semicircle in front of the player!
+    // 16 sleek pillars arranged in an ~85° front console arc — all 16 visible & clear of room walls!
     const u = stepIdx / (STEP_COUNT - 1);
-    const localAng = (u - 0.5) * (Math.PI * 1.18);
+    const localAng = (u - 0.5) * STEP_RING_ARC;
     const ang = this.stepRing.yaw + localAng;
     const r = this.stepRing.radius;
     const px = this.stepRing.origin[0] + Math.sin(ang) * r;
     const pz = this.stepRing.origin[2] - Math.cos(ang) * r;
     const h = this.stepHeightsArr[stepIdx] || 0.35;
     return [px, this.stepRing.origin[1] + h * 0.5, pz, h];
+  }
+
+  getStepPillarSummary(stepIdx) {
+    if (stepIdx < 0 || stepIdx >= STEP_COUNT) return '';
+    const tags = [];
+    if ((this.effectivePattern.kick[stepIdx] || 0) > 0) tags.push('KCK');
+    if ((this.effectivePattern.snare[stepIdx] || 0) > 0.05) tags.push('SNR');
+    if ((this.effectivePattern.ghost[stepIdx] || 0) > 0.05) tags.push('GST');
+    if ((this.effectivePattern.hat[stepIdx] || 0) > 0.05) tags.push('HAT');
+    if ((this.effectivePattern.perc[stepIdx] || 0) > 0.05) tags.push('PRC');
+    return tags.length > 0 ? tags.join('+') : 'EMPTY';
   }
 
   pickStepPillarAtNdc(cam, ndcX, ndcY, aspect) {
@@ -1140,30 +1753,112 @@ export class DawEngine {
     rdx *= inv; rdy *= inv; rdz *= inv;
 
     const rox = basis.ro[0], roy = basis.ro[1], roz = basis.ro[2];
+    const baseY = this.stepRing.origin[1];
     let bestT = Infinity;
     let bestStep = -1;
     let bestPos = null;
 
+    // Exact ray-to-vertical-pillar cylinder test (tall, crisp, accurate even on short/empty steps!)
     for (let s = 0; s < STEP_COUNT; s++) {
-      const [px, py, pz, h] = this.getStepPillarPos(s);
-      const hitR = Math.max(0.28, h * 0.42);
-      const ocx = rox - px;
-      const ocy = roy - py;
-      const ocz = roz - pz;
-      const b = ocx * rdx + ocy * rdy + ocz * rdz;
-      const c = ocx * ocx + ocy * ocy + ocz * ocz - hitR * hitR;
-      const disc = b * b - c;
+      const [px, _midY, pz, h] = this.getStepPillarPos(s);
+      const topY = baseY + Math.max(0.65, h + 0.16);
+      const hitR = 0.145; // clean individual cylinder hitbox matched to spacious 42cm pillar spacing!
+
+      // Solve closest approach in XZ plane: (rox + t*rdx - px)^2 + (roz + t*rdz - pz)^2 <= hitR^2
+      const ox = rox - px;
+      const oz = roz - pz;
+      const a = rdx * rdx + rdz * rdz;
+      if (a < 1e-6) continue;
+      const b = ox * rdx + oz * rdz;
+      const c = ox * ox + oz * oz - hitR * hitR;
+      const disc = b * b - a * c;
       if (disc < 0) continue;
-      const t = -b - Math.sqrt(disc);
-      if (t > 0.2 && t < bestT) {
-        bestT = t;
+      const sq = Math.sqrt(disc);
+      const t0 = (-b - sq) / a;
+      const t1 = (-b + sq) / a;
+      const tHit = t0 > 0.2 ? t0 : (t1 > 0.2 ? t1 : -1);
+      if (tHit <= 0 || tHit >= bestT) continue;
+
+      const hy = roy + rdy * tHit;
+      if (hy >= baseY - 0.12 && hy <= topY) {
+        bestT = tHit;
         bestStep = s;
-        bestPos = [rox + rdx * t, roy + rdy * t, roz + rdz * t];
+        bestPos = [px, Math.min(baseY + h, Math.max(baseY + 0.14, hy)), pz];
       }
     }
 
     if (bestStep < 0) return null;
-    return { hit: true, step: bestStep, t: bestT, pos: bestPos };
+    return {
+      hit: true,
+      step: bestStep,
+      t: bestT,
+      pos: bestPos,
+      summary: this.getStepPillarSummary(bestStep),
+    };
+  }
+
+  /**
+   * Breakcore Shotgun spread on the 3D Step Ring: blasts a real musical 5-step breakcore fill
+   * (cycling Amen Roll / Jungle Chop / Venetian Flurry / Gabber Slam) across center +/- 2 pillars!
+   */
+  blastStepRingShotgun(centerStep) {
+    const FILLS = [
+      {
+        name: 'AMEN ROLL',
+        steps: [
+          { kick: 2, snare: 0,    ghost: 0,    hat: 0.88, openhat: 0,    perc: 0,    tom: 0,    crash: 0 },
+          { kick: 0, snare: 0,    ghost: 0.72, hat: 0.85, openhat: 0,    perc: 0.45, tom: 0,    crash: 0 },
+          { kick: 0, snare: 1.0,  ghost: 0,    hat: 0.92, openhat: 0,    perc: 0,    tom: 0,    crash: 0.75 },
+          { kick: 0, snare: 0,    ghost: 0.84, hat: 0.76, openhat: 0,    perc: 0.82, tom: 0,    crash: 0 },
+          { kick: 0, snare: 0.94, ghost: 0,    hat: 0.90, openhat: 0.55, perc: 0,    tom: 0,    crash: 0 },
+        ],
+      },
+      {
+        name: 'JUNGLE CHOP',
+        steps: [
+          { kick: 0, snare: 0.92, ghost: 0,    hat: 0.80, openhat: 0,    perc: 0,    tom: 0,    crash: 0 },
+          { kick: 0, snare: 0,    ghost: 0.78, hat: 0.88, openhat: 0,    perc: 0.65, tom: 0,    crash: 0 },
+          { kick: 2, snare: 0.96, ghost: 0,    hat: 0.90, openhat: 0,    perc: 0,    tom: 0,    crash: 0 },
+          { kick: 0, snare: 0,    ghost: 0.62, hat: 0.92, openhat: 0.65, perc: 0.86, tom: 0,    crash: 0 },
+          { kick: 2, snare: 0,    ghost: 0.84, hat: 0.82, openhat: 0,    perc: 0,    tom: 0.60, crash: 0 },
+        ],
+      },
+      {
+        name: 'VENETIAN FLURRY',
+        steps: [
+          { kick: 0, snare: 0,    ghost: 0.82, hat: 0.90, openhat: 0,    perc: 0.85, tom: 0,    crash: 0 },
+          { kick: 0, snare: 0.88, ghost: 0.50, hat: 0.85, openhat: 0,    perc: 0,    tom: 0.72, crash: 0 },
+          { kick: 0, snare: 1.0,  ghost: 0,    hat: 0.95, openhat: 0,    perc: 0.90, tom: 0.82, crash: 0 },
+          { kick: 0, snare: 0.48, ghost: 0.92, hat: 0.88, openhat: 0,    perc: 0.78, tom: 0,    crash: 0 },
+          { kick: 2, snare: 0.96, ghost: 0,    hat: 0.92, openhat: 0.70, perc: 0,    tom: 0,    crash: 0 },
+        ],
+      },
+      {
+        name: 'GABBER SLAM',
+        steps: [
+          { kick: 2, snare: 0,    ghost: 0,    hat: 0.90, openhat: 0,    perc: 0,    tom: 0,    crash: 0 },
+          { kick: 2, snare: 0,    ghost: 0.65, hat: 0.92, openhat: 0,    perc: 0.75, tom: 0,    crash: 0 },
+          { kick: 2, snare: 1.0,  ghost: 0,    hat: 0.95, openhat: 0,    perc: 0,    tom: 0,    crash: 0.80 },
+          { kick: 0, snare: 0,    ghost: 0.86, hat: 0.88, openhat: 0,    perc: 0.88, tom: 0,    crash: 0 },
+          { kick: 2, snare: 0.85, ghost: 0,    hat: 0.90, openhat: 0.82, perc: 0,    tom: 0,    crash: 0 },
+        ],
+      },
+    ];
+
+    this._shotgunFillIdx = ((this._shotgunFillIdx ?? -1) + 1) % FILLS.length;
+    const fill = FILLS[this._shotgunFillIdx];
+    const blasted = [];
+    const offsets = [-2, -1, 0, 1, 2];
+    for (let i = 0; i < offsets.length; i++) {
+      const s = ((centerStep + offsets[i]) % STEP_COUNT + STEP_COUNT) % STEP_COUNT;
+      const spec = fill.steps[i];
+      for (const lane of PATTERN_LANES) {
+        this.stepOverrides[lane.id][s] = spec[lane.id] ?? 0;
+      }
+      const p = this.getStepPillarPos(s);
+      blasted.push({ step: s, pos: [p[0], p[1], p[2]] });
+    }
+    return { fillName: fill.name, blasted };
   }
 
   editStepPillar(stepIdx, toolId, { alt = false } = {}) {
@@ -1250,21 +1945,24 @@ export class DawEngine {
   }
 
   // =========================================================================
-  // PER-FRAME TICK (MASTER CLOCK, BAR QUANTIZATION, PATH LOOPER)
+  // PER-FRAME TICK (MASTER CLOCK, BAR QUANTIZATION, AMEN BURST, PATH LOOPER)
   // =========================================================================
-  update(dt, playing, cam, weaponMod, { onBarQuantizedScene = null } = {}) {
-    let stepChanged = false;
-    let barWrapped = false;
+  syncFromAudioStep(audioStep, playing, { onBarQuantizedScene = null, onAmenBurstChange = null } = {}) {
+    if (!playing || typeof audioStep !== 'number' || !Number.isFinite(audioStep)) return { stepChanged: false, barWrapped: false, amenEvent: null };
+    this._audioClockActive = true;
+    const s = ((Math.floor(audioStep) % STEP_COUNT) + STEP_COUNT) % STEP_COUNT;
+    if (s === this.currentStep) return { stepChanged: false, barWrapped: false, amenEvent: null };
 
-    if (playing) {
-      const stepsPerSec = (this.currentBpm / 60) * 4;
-      const prevStep = this.currentStep;
-      this.stepPhase += dt * stepsPerSec;
-      const nextStep = Math.floor(this.stepPhase) % STEP_COUNT;
-      if (nextStep !== prevStep) {
-        stepChanged = true;
-        this.currentStep = nextStep;
-        if (nextStep === 0 && prevStep > 8) {
+    const prevStep = this.currentStep;
+    const delta = (s - prevStep + STEP_COUNT) % STEP_COUNT;
+    let barWrapped = false;
+    let amenEvent = null;
+
+    if (delta > 0 && delta <= 4) {
+      for (let i = 1; i <= delta; i++) {
+        const cur = (prevStep + i) % STEP_COUNT;
+        this.currentStep = cur;
+        if (cur === 0 && (prevStep + i - 1) % STEP_COUNT > 8) {
           this.barCount++;
           barWrapped = true;
           if (this.queuedSceneSlot >= 0) {
@@ -1273,6 +1971,50 @@ export class DawEngine {
             const restored = this.restoreSceneOverrides(slot);
             if (restored && onBarQuantizedScene) onBarQuantizedScene(slot, restored);
           }
+        }
+        const ev = this._advanceAmenBurstOnStep(cur, onAmenBurstChange);
+        if (ev) amenEvent = ev;
+      }
+    } else {
+      this.currentStep = s;
+      const ev = this._advanceAmenBurstOnStep(s, onAmenBurstChange);
+      if (ev) amenEvent = ev;
+    }
+
+    const baseBar = Math.floor(this.stepPhase / STEP_COUNT) * STEP_COUNT;
+    this.stepPhase = baseBar + this.currentStep + 0.04;
+    return { stepChanged: true, barWrapped, currentStep: this.currentStep, amenEvent };
+  }
+
+  update(dt, playing, cam, weaponMod, { onBarQuantizedScene = null, onAmenBurstChange = null } = {}) {
+    let stepChanged = false;
+    let barWrapped = false;
+    let amenEvent = null;
+
+    if (playing) {
+      const stepsPerSec = (this.currentBpm / 60) * 4;
+      if (this._audioClockActive) {
+        // Keep smooth sub-step fractional phase for animations while worklet telemetry owns exact step edges
+        const curBase = Math.floor(this.stepPhase);
+        this.stepPhase = Math.min(curBase + 0.96, this.stepPhase + dt * stepsPerSec);
+      } else {
+        const prevStep = this.currentStep;
+        this.stepPhase += dt * stepsPerSec;
+        const nextStep = Math.floor(this.stepPhase) % STEP_COUNT;
+        if (nextStep !== prevStep) {
+          stepChanged = true;
+          this.currentStep = nextStep;
+          if (nextStep === 0 && prevStep > 8) {
+            this.barCount++;
+            barWrapped = true;
+            if (this.queuedSceneSlot >= 0) {
+              const slot = this.queuedSceneSlot;
+              this.queuedSceneSlot = -1;
+              const restored = this.restoreSceneOverrides(slot);
+              if (restored && onBarQuantizedScene) onBarQuantizedScene(slot, restored);
+            }
+          }
+          amenEvent = this._advanceAmenBurstOnStep(nextStep, onAmenBurstChange);
         }
       }
     }
@@ -1321,7 +2063,7 @@ export class DawEngine {
     }
 
     this.packUniforms();
-    return { stepChanged, barWrapped, currentStep: this.currentStep, playbackSample };
+    return { stepChanged, barWrapped, currentStep: this.currentStep, amenEvent, playbackSample };
   }
 
   packUniforms() {
@@ -1333,7 +2075,7 @@ export class DawEngine {
     this.stepRingMetaVec[0] = this.stepRing.yaw;
     this.stepRingMetaVec[1] = this.currentStep;
     this.stepRingMetaVec[2] = this.stepRing.radius;
-    this.stepRingMetaVec[3] = 0;
+    this.stepRingMetaVec[3] = this.stepRing.hoveredStep;
 
     const pl = this.pathLooper;
     const modeNum = pl.mode === 'recording' ? 1.0 : (pl.mode === 'playing' ? 2.0 : 0.0);

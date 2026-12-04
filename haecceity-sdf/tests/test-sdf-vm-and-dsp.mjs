@@ -8,10 +8,12 @@ import { createScene } from '../../haecceity/src/xy-allocator.js';
 import { textToPhonemes } from '../../haecceity/src/audio/mumble.js';
 import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpiler.js';
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../src/audio/haecceity-breaks.js';
+import { LiveSampleOrbEngine } from '../src/audio/live-sampler.js';
 import { WavRecorder } from '../src/audio/wav-recorder.js';
 import { DawEngine, PATTERN_LANES, SOUND_SOURCES } from '../src/daw/daw-engine.js';
 import { MidiGamepadController } from '../src/daw/midi-gamepad.js';
 import { ENEMY_TYPE, WorldEntityManager, isConvergenceSector } from '../src/game/world-entities.js';
+import { ClipRecorder } from '../src/visual/clip-recorder.js';
 import {
   CHAMBER_PRESETS,
   GENRE_BIN_PROJECTS,
@@ -572,3 +574,92 @@ assert.ok(Math.abs(sculptedFrame.unstableDsp.droneBaseHz - 65.41) < 0.2, 'Musica
 daw3.lockCurrentSound(sculptedFrame);
 assert.equal(daw3.compositionLock, true, 'Track Lock must lock current sound & patterns');
 console.log('   PASS: Unlimited weapon range, 2-word hints, 6 visible 3D sound sources, 9-lane velocity sequencer & Sound Inspector verified.');
+
+console.log('10. Testing Next-Level Weapons (Beat-Quantized Amen Break Shotgun, Gravity Grab & Throw), Live Sample Orb & Clip Recorder...');
+const daw4 = new DawEngine();
+daw4.toggleStepRing(CHAMBER_PRESETS[0].fps, -1.5625);
+
+// 10a. Beat-Quantized Amen Break Shotgun: shooting SYNTH queues to next beat, replaces SYNTH with Kit 10 Amen Vault for 2 beats, then cleanly restores!
+daw4.currentStep = 1; // mid-beat 1 -> must queue cleanly until beat boundary (step 3 lookahead -> step 4 downbeat)
+const qRes = daw4.triggerAmenShotgunBurst({
+  targetKind: 'soundSource',
+  targetId: 'unstable',
+  targetLabel: 'SYNTH',
+  durationSteps: 8,
+  playing: true,
+});
+assert.equal(qRes.state, 'queued', 'Off-beat Break Shotgun shot must queue cleanly to the next beat');
+assert.ok(daw4.getEffectiveMixGains().haecceity.unstableGain > 0.3, 'SYNTH must stay untouched while queued before the beat');
+
+const amenEvents = [];
+// Advance step 2 (still queued) -> step 3 (lookahead arms right before Beat 2 downbeat!)
+daw4.syncFromAudioStep(2, true, { onAmenBurstChange: (ev) => amenEvents.push(ev) });
+assert.equal(daw4.amenBurst.state, 'queued', 'Must remain queued on step 2');
+daw4.syncFromAudioStep(3, true, { onAmenBurstChange: (ev) => amenEvents.push(ev) });
+assert.equal(daw4.amenBurst.state, 'active', 'Must activate right before Beat 2 downbeat');
+assert.deepEqual(amenEvents, ['started'], 'Must emit started event when beat boundary arrives');
+
+// During the 2-beat Amen burst: native Haecceity DrumVoice (Kit 10) + IdmUnit (model 5, alt 1 breakcore chopper) runs at full punch while SYNTH is replaced!
+const amenFrame = daw4.applyDawToFrame(bFrame);
+assert.equal(amenFrame.kitIndex, 10, 'First Amen Break Shotgun burst must engage Haecceity Kit 10 (Amen Vault)');
+assert.equal(amenFrame.polymeterSkew, 0, 'Active Amen burst must lock polymeterSkew=0 for strict 4/4 BPM sync');
+assert.equal(amenFrame.idm.model, 5, 'Active Amen burst must engage Haecceity IdmUnit model 5 (Breakcore Ratchet/Cut)');
+assert.equal(amenFrame.idm.alt, 1, 'Active Amen burst must enable IdmUnit alt=1 break mode');
+assert.ok(amenFrame.idm.wet >= 0.9 && amenFrame.idm.amount >= 0.85, 'IdmUnit breakcore chopper must run hot during burst');
+assert.equal(amenFrame.kickPattern[10] > 0 && amenFrame.kickPattern[11] > 0 && amenFrame.kickPattern[12] === 0, true,
+  'Amen Bar 1 pattern must have authentic double-kick on steps 10 & 11 (not 12!)');
+assert.equal(daw4.getEffectiveMixGains().haecceity.unstableGain, 0, 'Shooting SYNTH beacon must replace/duck SYNTH during Amen burst');
+assert.ok(daw4.getEffectiveMixGains().haecceity.drumGain >= 0.95 && daw4.getEffectiveMixGains().haecceity.idmGain >= 1.05,
+  'Native Haecceity drum + IDM breakcore bus must punch cleanly during burst');
+
+// Run the active Amen Break Shotgun frame through the REAL HaecceityProcessor AudioWorklet!
+hProc.handleMessage({ type: 'xyFrame', frame: amenFrame });
+let amenBurstPeak = 0;
+for (let b = 0; b < 48; b++) {
+  assert.equal(hProc.process([], [[hOutL, hOutR]]), true);
+  for (let i = 0; i < 128; i++) {
+    assert.ok(Number.isFinite(hOutL[i]) && Number.isFinite(hOutR[i]), `Non-finite native Amen burst sample at ${b}:${i}`);
+    assert.ok(Math.abs(hOutL[i]) <= 1.0001 && Math.abs(hOutR[i]) <= 1.0001, `Limiter exceeded on native Amen burst at ${b}:${i}`);
+    amenBurstPeak = Math.max(amenBurstPeak, Math.abs(hOutL[i]), Math.abs(hOutR[i]));
+  }
+}
+assert.ok(amenBurstPeak > 0.25, `Native Haecceity Amen burst must output strong audio, got peak=${amenBurstPeak.toFixed(3)}`);
+
+// Advance 8 sixteenth-note steps (2 full beats: steps 4..11) -> must cleanly end on Beat 4 boundary & restore SYNTH + original pattern!
+for (let step = 4; step <= 11; step++) {
+  daw4.syncFromAudioStep(step, true, { onAmenBurstChange: (ev) => amenEvents.push(ev) });
+}
+assert.equal(daw4.amenBurst.state, 'idle', 'Amen burst must end cleanly after 8 steps (2 beats)');
+assert.deepEqual(amenEvents, ['started', 'ended'], 'Must emit ended event on beat boundary');
+assert.ok(daw4.getEffectiveMixGains().haecceity.unstableGain > 0.3, 'SYNTH stem must cleanly restore after 2-beat Amen burst');
+assert.equal(daw4.stepOverrides.snare[6], null, 'Beat-quantized Amen burst must NOT permanently overwrite user stepOverrides');
+
+// Step Ring shotgun fill helper sanity check
+const { fillName, blasted } = daw4.blastStepRingShotgun(6);
+assert.equal(blasted.length, 5, 'Step Ring shotgun spread covers center + 4 neighboring pillars');
+assert.equal(fillName, 'AMEN ROLL', 'First fill preset should be AMEN ROLL');
+
+// Gravity Grab & Throw physics on 3D Sound Node
+const fpsTestCam = { mode: 'fps', ...CHAMBER_PRESETS[0].fps };
+assert.equal(daw4.grabSoundNode(0), true, 'Must grab 3D sound node 0 (KICK)');
+daw4.stepSoundNodePhysics(0.05, fpsTestCam, CHAMBER_PRESETS[0].tape, [0, 0, 0], -1.5625);
+const released = daw4.releaseGrabbedNode(fpsTestCam, 14.0);
+assert.ok(released && released.source.id === 'kick', 'Must release grabbed KICK orb with throw velocity');
+let orbImpacts = 0;
+for (let f = 0; f < 90; f++) {
+  daw4.stepSoundNodePhysics(1 / 60, fpsTestCam, CHAMBER_PRESETS[0].tape, [0, 0, 0], -1.5625, {
+    onImpact: () => { orbImpacts++; },
+  });
+}
+assert.ok(orbImpacts >= 1, `Thrown sound orb must collide with floor/SDF wall and trigger impact burst, got ${orbImpacts}`);
+
+// LiveSampleOrbEngine slice scrambling & ClipRecorder sanity check
+const sampler = new LiveSampleOrbEngine();
+sampler.active = true;
+sampler.shotgunScramble(4);
+assert.equal(sampler.sliceMap.length, 16);
+const clipRec = new ClipRecorder({ maxDurationSec: 15 });
+assert.equal(clipRec.recording, false);
+assert.ok(htmlSrc.includes('id="mic-orb-btn"') && htmlSrc.includes('id="clip-rec-btn"') && htmlSrc.includes('id="drop-audio-overlay"'),
+  'index.html must include [M] MIC, CLIP recorder, and drag-and-drop audio overlay');
+console.log('   PASS: Break Shotgun, Gravity Grab/Throw physics, Live Sample Orb & Clip Recorder verified.');

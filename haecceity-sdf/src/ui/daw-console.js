@@ -55,6 +55,7 @@ export class DawConsoleUI {
     this.inspCtrl = {};
     this.vmRows = [];
     this.statusFlashTimer = null;
+    this.seqDrag = null;
 
     if (this.root) this.buildDom();
   }
@@ -152,6 +153,10 @@ export class DawConsoleUI {
     this.recLblEl = document.createElement('span');
     this.recLblEl.textContent = 'REC WAV [V]';
     this.recBtn.append(this.recDotEl, this.recLblEl);
+    this.clipRecBtn = this.makeBtn('REC CLIP', () => this.cb.onToggleClipRec?.());
+    this.clipRecBtn.title = 'Record 15s synced video + audio clip [Shift+V]';
+    this.micOrbBtn = this.makeBtn('MIC ORB [M]', () => this.cb.onToggleMicOrb?.());
+    this.micOrbBtn.title = 'Record mic into 3D shootable orb (or drag-drop .wav/.mp3)';
     this.stemsRecBtn = this.makeBtn('MODE:MIX', () => this.cb.onToggleRecStems?.());
     this.saveSetBtn = this.makeBtn('SAVE SET', () => {
       this.cb.onSaveSet?.();
@@ -159,7 +164,7 @@ export class DawConsoleUI {
     });
     topBar.append(
       this.playBtn, this.bpmLockBtn, this.bpmDownBtn, this.bpmUpBtn,
-      this.tapBtn, this.breakBtn, this.kitBtn, this.recBtn, this.stemsRecBtn, this.saveSetBtn
+      this.tapBtn, this.breakBtn, this.kitBtn, this.recBtn, this.clipRecBtn, this.micOrbBtn, this.stemsRecBtn, this.saveSetBtn
     );
     this.studioView.appendChild(topBar);
 
@@ -269,7 +274,7 @@ export class DawConsoleUI {
     seqHead.className = 'daw-sec-head';
     const seqTitle = document.createElement('span');
     seqTitle.className = 'daw-sec-title';
-    seqTitle.textContent = '9-LANE VELOCITY SEQUENCER (LMB:VEL · RMB:CLR · E:EUCLID)';
+    seqTitle.textContent = '9-LANE SEQUENCER (CLICK/DRAG:PAINT · SHIFT:VEL · RMB:ERASE · E:EUCLID)';
     const clrAllBtn = this.makeBtn('CLEAR ALL', () => this.cb.onClearAllLanes?.(), 'daw-mini');
     const rstSeqBtn = this.makeBtn('AUTO GROOVE', () => this.cb.onClearSteps?.(), 'daw-mini');
     const seqBtns = document.createElement('div');
@@ -277,6 +282,16 @@ export class DawConsoleUI {
     seqBtns.append(clrAllBtn, rstSeqBtn);
     seqHead.append(seqTitle, seqBtns);
     seqBox.appendChild(seqHead);
+
+    const endSeqDrag = () => { this.seqDrag = null; };
+    window.addEventListener('pointerup', endSeqDrag);
+    window.addEventListener('pointercancel', endSeqDrag);
+    window.addEventListener('blur', endSeqDrag);
+
+    const paintCell = (laneId, stepIdx, paintOn) => {
+      const val = paintOn ? (laneId === 'kick' ? 2 : 0.92) : 0;
+      this.cb.onSetStepCell?.(laneId, stepIdx, val);
+    };
 
     for (const lane of PATTERN_LANES) {
       const row = document.createElement('div');
@@ -292,14 +307,39 @@ export class DawConsoleUI {
         const cell = document.createElement('button');
         cell.type = 'button';
         cell.className = 'daw-cell' + ((s % 4 === 0) ? ' is-beat' : '');
-        cell.addEventListener('click', () => {
+        cell.dataset.laneId = lane.id;
+        cell.dataset.stepIdx = String(s);
+        cell.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
           cell.blur();
-          this.cb.onCycleStepVel?.(lane.id, s);
+          if (e.button === 2) {
+            this.seqDrag = { paintOn: false, painted: new Set([`${lane.id}:${s}`]) };
+            paintCell(lane.id, s, false);
+            return;
+          }
+          if (e.button !== 0) return;
+          if (e.shiftKey) {
+            this.cb.onCycleStepVel?.(lane.id, s);
+            return;
+          }
+          const isOn = cell.classList.contains('is-ghost')
+            || cell.classList.contains('is-active')
+            || cell.classList.contains('is-accent');
+          const paintOn = !isOn;
+          this.seqDrag = { paintOn, painted: new Set([`${lane.id}:${s}`]) };
+          paintCell(lane.id, s, paintOn);
+        });
+        cell.addEventListener('pointerenter', () => {
+          if (!this.seqDrag) return;
+          const key = `${lane.id}:${s}`;
+          if (this.seqDrag.painted.has(key)) return;
+          this.seqDrag.painted.add(key);
+          paintCell(lane.id, s, this.seqDrag.paintOn);
         });
         cell.addEventListener('contextmenu', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          this.cb.onClearStepCell?.(lane.id, s);
         });
         row.appendChild(cell);
         this.cellEls[lane.id].push(cell);
@@ -843,6 +883,7 @@ export class DawConsoleUI {
     if (!this.isOpen || !this.root) return;
     const {
       daw, playing, breakCycleIdx, kitIndex, recording, recSec, recStems,
+      clipRecording, clipSec, micRecording, sampleActive,
       breakName, qualityMode, tape, hoverInst, writeInst, rayInstSet,
       cinemaMode, cinemaMutate, morphLfo, midiCtrl, frame, autoErode,
     } = state;
@@ -859,7 +900,7 @@ export class DawConsoleUI {
       this.bpmLockBtn.classList.toggle('is-on', daw.bpmLock !== null);
 
       const bLabel = breakCycleIdx >= 0 ? HAECCEITY_BREAKS[breakCycleIdx]?.name : (breakName || 'AUTO');
-      this.breakBtn.textContent = `BRK:${String(bLabel).slice(0, 12).toUpperCase()}`;
+      this.breakBtn.textContent = `BRK:${String(bLabel).slice(0, 16).toUpperCase()}`;
 
       const kName = (DRUM_KIT_NAMES[kitIndex] || `KIT ${kitIndex}`).replace(/^\d+\s+/, '');
       this.kitBtn.textContent = `KIT:${kName.slice(0, 10)}`;
@@ -872,6 +913,15 @@ export class DawConsoleUI {
         this.recLblEl.textContent = 'REC WAV [V]';
       }
       this.recBtn.classList.toggle('is-rec', !!recording);
+      if (this.clipRecBtn) {
+        this.clipRecBtn.textContent = clipRecording ? `CLIP ${(clipSec || 0).toFixed(1)}s` : 'REC CLIP';
+        this.clipRecBtn.classList.toggle('is-rec', !!clipRecording);
+      }
+      if (this.micOrbBtn) {
+        this.micOrbBtn.textContent = micRecording ? 'MIC:REC...' : (sampleActive ? 'ORB:LIVE [M]' : 'MIC ORB [M]');
+        this.micOrbBtn.classList.toggle('is-rec', !!micRecording);
+        this.micOrbBtn.classList.toggle('is-on', !micRecording && !!sampleActive);
+      }
       this.stemsRecBtn.textContent = recStems ? 'MODE:STEMS' : 'MODE:MIX';
       this.stemsRecBtn.classList.toggle('is-on', !!recStems);
 
