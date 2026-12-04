@@ -83,8 +83,8 @@ export class SdfHaecceityAudioBridge {
           throw new Error('AudioWorklet unavailable');
         }
 
-        const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=8', import.meta.url).href;
-        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=7', import.meta.url).href;
+        const haecceityUrl = new URL('../../../haecceity/src/audio/haecceity-worklet.js?v=9', import.meta.url).href;
+        const chamberUrl = new URL('./sdf-chamber-worklet.js?v=8', import.meta.url).href;
 
         await Promise.all([
           ctx.audioWorklet.addModule(haecceityUrl),
@@ -128,15 +128,24 @@ export class SdfHaecceityAudioBridge {
           }
         };
 
-        // Route Haecceity Web DIRECTLY to speakers via a unity-gain dry bypass gate (100% pure, punchy sound!),
-        // PLUS a clean parallel send into the 3D SDF acoustic reflection / foley / perf-FX worklet.
+        // Route Haecceity Web via a unity-gain dry bypass gate PLUS parallel 3D SDF acoustic chamber send
+        // into a transparent peak safety limiter before ctx.destination so dry+wet summing never hard-clips!
         // When Tape Stop / Beat Repeat / DJ Filter is engaged, dryGainNode smoothly dips to 0 in 8ms.
         this.dryGainNode = ctx.createGain();
         this.dryGainNode.gain.value = 1.0;
+
+        this.masterLimiter = ctx.createDynamicsCompressor();
+        this.masterLimiter.threshold.value = -1.0;
+        this.masterLimiter.knee.value = 2.0;
+        this.masterLimiter.ratio.value = 16.0;
+        this.masterLimiter.attack.value = 0.002;
+        this.masterLimiter.release.value = 0.06;
+
         this.haecceityNode.connect(this.dryGainNode);
-        this.dryGainNode.connect(ctx.destination);
+        this.dryGainNode.connect(this.masterLimiter);
         this.haecceityNode.connect(this.chamberNode);
-        this.chamberNode.connect(ctx.destination);
+        this.chamberNode.connect(this.masterLimiter);
+        this.masterLimiter.connect(ctx.destination);
 
         this.ready = true;
 

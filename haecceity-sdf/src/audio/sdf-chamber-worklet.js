@@ -29,6 +29,50 @@ function fastTanh(x) {
   return Math.tanh(x);
 }
 
+function polyBlep(t, dt) {
+  if (dt <= 0) return 0;
+  if (t < dt) {
+    const x = t / dt;
+    return x + x - x * x - 1.0;
+  }
+  if (t > 1.0 - dt) {
+    const x = (t - 1.0) / dt;
+    return x * x + x + x + 1.0;
+  }
+  return 0.0;
+}
+
+function blepSaw(phase, dt) {
+  const d = dt > 0.45 ? 0.45 : dt;
+  return (2.0 * phase - 1.0) - polyBlep(phase, d);
+}
+
+function softClipCeiling(x, thresh = 0.90, ceiling = 0.992) {
+  if (!Number.isFinite(x)) return 0;
+  const ax = Math.abs(x);
+  if (ax <= thresh) return x;
+  const span = ceiling - thresh;
+  const over = (ax - thresh) / span;
+  const shaped = thresh + span * (over / (1.0 + over));
+  return x >= 0 ? shaped : -shaped;
+}
+
+class SchroederAllpass {
+  constructor(delaySamples, g = 0.52) {
+    this.size = Math.max(8, delaySamples | 0);
+    this.buf = new Float32Array(this.size);
+    this.idx = 0;
+    this.g = g;
+  }
+  process(x) {
+    const d = this.buf[this.idx];
+    const v = x + this.g * d;
+    this.buf[this.idx] = Number.isFinite(v) ? v : 0;
+    this.idx = (this.idx + 1) % this.size;
+    return d - this.g * v;
+  }
+}
+
 class DCBlock {
   constructor() {
     this.x1 = 0;
@@ -46,8 +90,10 @@ class SimpleSVF {
   constructor() {
     this.ic1 = 0;
     this.ic2 = 0;
+    this.out = { low: 0, band: 0, high: 0 };
   }
   process(v0, cutoffHz, q, sr) {
+    const o = this.out;
     const fc = clamp(cutoffHz, 28, sr * 0.42);
     const k = 1.0 / clamp(q, 0.4, 8.0);
     const g = Math.tan(Math.PI * fc / sr);
@@ -62,9 +108,13 @@ class SimpleSVF {
     if (!Number.isFinite(this.ic1) || !Number.isFinite(this.ic2)) {
       this.ic1 = 0;
       this.ic2 = 0;
-      return { low: 0, band: 0, high: 0 };
+      o.low = 0; o.band = 0; o.high = 0;
+      return o;
     }
-    return { low: v2, band: v1, high: v0 - k * v1 - v2 };
+    o.low = v2;
+    o.band = v1;
+    o.high = v0 - k * v1 - v2;
+    return o;
   }
 }
 
@@ -79,13 +129,16 @@ class InterpDelay {
     this.w = (this.w + 1) % this.size;
   }
   read(delaySamples) {
-    const d = clamp(delaySamples, 1.0, this.size - 3);
+    const d = clamp(delaySamples, 1.0, this.size - 4);
     let pos = this.w - 1 - d;
-    if (pos < 0) pos += this.size;
+    while (pos < 0) pos += this.size;
     const i0 = Math.floor(pos) % this.size;
+    const im1 = (i0 - 1 + this.size) % this.size;
     const i1 = (i0 + 1) % this.size;
-    const frac = pos - Math.floor(pos);
-    return this.buf[i0] + (this.buf[i1] - this.buf[i0]) * frac;
+    const i2 = (i0 + 2) % this.size;
+    const f = pos - Math.floor(pos);
+    const a = this.buf[im1], b = this.buf[i0], c = this.buf[i1], dVal = this.buf[i2];
+    return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - dVal + f * (3 * (b - c) + dVal - a)));
   }
 }
 
@@ -124,10 +177,11 @@ class FootstepFoley {
 
     this.rng = (Math.imul(this.rng, 1664525) + 1013904223) >>> 0;
     const n = (this.rng / 2147483648.0) - 1.0;
+    const atk = Math.min(1.0, this.age / 0.0014);
     const f = 95 * Math.exp(-u * 12) + 38;
     this.p1 = (this.p1 + f * dt) % 1;
-    this.lp += (n - this.lp) * (this.mat === 4 || this.mat === 5 ? 0.45 : 0.16);
-    const s = (Math.sin(TAU * this.p1) * Math.exp(-u * 14) * 0.45 + this.lp * Math.exp(-u * 22) * 0.32) * 0.32;
+    this.lp += (n - this.lp) * (this.mat === 4 || this.mat === 5 ? 0.36 : 0.14);
+    const s = (Math.sin(TAU * this.p1) * Math.exp(-u * 14) * 0.45 + this.lp * Math.exp(-u * 22) * 0.30) * atk * 0.32;
     return [s * (1 - this.pan), s * (1 + this.pan)];
   }
 }
@@ -144,6 +198,7 @@ class WeaponFoley {
       p1: 0,
       rng: 0x1337,
       pan: 0,
+      svf: new SimpleSVF(),
     }));
     this.cursor = 0;
     this.beamMode = 0;
@@ -188,17 +243,21 @@ class WeaponFoley {
 
       v.rng = (Math.imul(v.rng, 1664525) + 1013904223) >>> 0;
       const noise = (v.rng / 2147483648.0) - 1.0;
+      const atk = Math.min(1.0, v.age / 0.0012);
       let s = 0;
 
       if (v.weapon === 2 || v.weapon === 7) {
         const f = (v.weapon === 7 ? 95 : 130) * Math.exp(-u * 8.0) + 28;
         v.p1 = (v.p1 + f * dt) % 1;
-        s = (Math.sin(TAU * v.p1) * Math.exp(-u * 5.0) * 0.55 + noise * Math.exp(-u * 14.0) * 0.25) * 0.42;
+        const shapedN = v.svf.process(noise, 1400 + (1 - u) * 2400, 1.1, this.sr).low;
+        s = (Math.sin(TAU * v.p1) * Math.exp(-u * 5.0) * 0.55 + shapedN * Math.exp(-u * 14.0) * 0.28) * atk * 0.42;
       } else if (v.weapon === 5) {
-        const gate = (((v.age * 4000) | 0) & 3) ? 1 : 0.2;
-        s = noise * gate * Math.exp(-u * 11.0) * 0.30;
+        const gate = (((v.age * 4000) | 0) & 3) ? 1 : 0.25;
+        const shapedN = v.svf.process(noise, 2600, 1.6, this.sr).band;
+        s = shapedN * gate * Math.exp(-u * 11.0) * atk * 0.34;
       } else {
-        s = noise * Math.exp(-u * 20.0) * 0.26;
+        const shapedN = v.svf.process(noise, 2200 + (v.weapon * 420), 1.3, this.sr).band;
+        s = shapedN * Math.exp(-u * 20.0) * atk * 0.32;
       }
 
       outL += s * (1 - v.pan);
@@ -246,6 +305,7 @@ class SpatialEnemyAudio {
       p1: 0,
       p2: 0,
       rng: 0x7711,
+      nLp: 0,
     }));
     this.evCursor = 0;
   }
@@ -351,7 +411,10 @@ class SpatialEnemyAudio {
         continue;
       }
       ev.rng = (Math.imul(ev.rng, 1664525) + 1013904223) >>> 0;
-      const n = (ev.rng / 2147483648.0) - 1.0;
+      const rawN = (ev.rng / 2147483648.0) - 1.0;
+      ev.nLp += (rawN - ev.nLp) * 0.24;
+      const n = ev.nLp;
+      const atk = Math.min(1.0, ev.age / 0.0014);
       let s = 0;
 
       if (ev.kind === 1) {
@@ -404,8 +467,8 @@ class SpatialEnemyAudio {
 
       const gL = Math.sqrt(0.5 * (1.0 - ev.pan));
       const gR = Math.sqrt(0.5 * (1.0 + ev.pan));
-      outL += s * gL;
-      outR += s * gR;
+      outL += s * atk * gL;
+      outR += s * atk * gR;
     }
 
     return [outL, outR];
@@ -430,19 +493,24 @@ class SpatialTotemSynth {
       active: false,
       type: idx % 4,
       pan: 0,
+      curPan: 0,
       gain: 0,
       targetGain: 0,
       pitch: 0.5,
       p1: 0,
       p2: 0,
       env: 0,
+      atkEnv: 0,
+      noteMul: 1.0,
+      grainPhase: (idx * 0.25) % 1,
+      grainR: (idx * 512) % 4096,
       svf: new SimpleSVF(),
     }));
-    // Tiny ring buffer for Type 3 Granular Shimmer
+    // Ring buffer for Type 3 Granular Shimmer (dual overlapping Hann grains)
     this.grainSize = Math.max(4096, Math.floor(sr * 0.35));
     this.grainBuf = new Float32Array(this.grainSize);
     this.grainW = 0;
-    this.grainR = 0;
+    this.grainLen = Math.max(1024, Math.floor(sr * 0.048));
   }
 
   updateTotems(list) {
@@ -461,6 +529,18 @@ class SpatialTotemSynth {
       const dist = Math.max(0.4, Number(src.dist) || 3.0);
       t.targetGain = clamp(1.0 / (0.65 + dist * 0.34), 0, 0.95);
     }
+  }
+
+  readShimmerGrain(ph) {
+    const lag = 16 + (1.0 - ph) * this.grainLen;
+    let pos = this.grainW - 1 - lag;
+    while (pos < 0) pos += this.grainSize;
+    const i0 = Math.floor(pos) % this.grainSize;
+    const i1 = (i0 + 1) % this.grainSize;
+    const frac = pos - Math.floor(pos);
+    const sample = this.grainBuf[i0] + (this.grainBuf[i1] - this.grainBuf[i0]) * frac;
+    const win = 0.5 - 0.5 * Math.cos(TAU * ph);
+    return sample * win;
   }
 
   process(playing, roomMono) {
@@ -485,6 +565,7 @@ class SpatialTotemSynth {
     for (let i = 0; i < 4; i++) {
       const t = this.totems[i];
       t.gain += (t.targetGain - t.gain) * 0.002;
+      t.curPan += (t.pan - t.curPan) * 0.004;
       if (t.gain < 0.0015 || !playing) {
         if (t.gain < 0.0015) t.active = false;
         continue;
@@ -501,43 +582,48 @@ class SpatialTotemSynth {
         t.p2 = (t.p2 + f2 * dt) % 1;
         s = (Math.sin(TAU * t.p1) * 0.65 + Math.sin(TAU * t.p2) * 0.35) * 0.14;
       } else if (t.type === 1) {
-        // 1: EUCLID BELL — 5-in-16 Euclidean FM metallic chime
+        // 1: EUCLID BELL — 5-in-16 Euclidean FM metallic chime (anti-click 2ms attack)
         if (stepTrig >= 0 && (((stepTrig * 5 + i * 3) % 16) < 5)) {
           t.env = 1.0;
+          t.atkEnv = 0.0;
         }
         t.env *= Math.exp(-dt * 9.5);
+        t.atkEnv = Math.min(1.0, t.atkEnv + dt * 500.0);
         if (t.env > 0.002) {
           const fc = rootHz * 4.0 * pitchMul;
           t.p2 = (t.p2 + fc * 2.756 * dt) % 1;
           const mod = Math.sin(TAU * t.p2) * 2.4 * t.env;
           t.p1 = (t.p1 + fc * dt) % 1;
-          s = Math.sin(TAU * t.p1 + mod) * t.env * 0.18;
+          s = Math.sin(TAU * t.p1 + mod) * t.env * t.atkEnv * 0.18;
         }
       } else if (t.type === 2) {
-        // 2: ACID PULSE — 7-in-16 resonant saw squelch
+        // 2: ACID PULSE — 7-in-16 PolyBLEP resonant saw squelch with latched step pitch
         if (stepTrig >= 0 && (((stepTrig * 7 + i * 5) % 16) < 7)) {
           t.env = 1.0;
+          t.atkEnv = 0.0;
+          t.noteMul = (stepTrig & 3) === 0 ? 1.0 : ((stepTrig & 2) ? 1.189 : 1.498);
         }
         t.env *= Math.exp(-dt * 14.0);
+        t.atkEnv = Math.min(1.0, t.atkEnv + dt * 500.0);
         if (t.env > 0.002) {
-          const noteMul = (stepTrig & 3) === 0 ? 1.0 : ((stepTrig & 2) ? 1.189 : 1.498);
-          const f = rootHz * 2.0 * pitchMul * noteMul;
-          t.p1 = (t.p1 + f * dt) % 1;
-          const saw = t.p1 * 2.0 - 1.0;
-          const filt = t.svf.process(saw, 220 + t.env * 2600, 4.5, this.sr);
-          s = fastTanh(filt.low * 1.6) * t.env * 0.16;
+          const f = rootHz * 2.0 * pitchMul * t.noteMul;
+          const fDt = f * dt;
+          t.p1 = (t.p1 + fDt) % 1;
+          const saw = blepSaw(t.p1, fDt);
+          const filt = t.svf.process(saw, 220 + t.env * 2600, 4.2, this.sr);
+          s = fastTanh(filt.low * 1.55) * t.env * t.atkEnv * 0.16;
         }
       } else {
-        // 3: GRANULAR SHIMMER — octave-up double-speed windowed read from room buffer
+        // 3: GRANULAR SHIMMER — dual 180°-overlapping interpolated Hann-windowed pitch-shift grains
         const rate = 1.5 + t.pitch * 1.0;
-        this.grainR = (this.grainR + rate) % this.grainSize;
-        const rIdx = Math.floor(this.grainR);
-        const win = 0.5 - 0.5 * Math.cos(TAU * ((this.grainR % 2048) / 2048));
-        s = this.grainBuf[rIdx] * win * 0.42;
+        t.grainPhase = (t.grainPhase + (rate - 1.0) / this.grainLen) % 1.0;
+        const phA = t.grainPhase;
+        const phB = (phA + 0.5) % 1.0;
+        s = (this.readShimmerGrain(phA) + this.readShimmerGrain(phB)) * 0.36;
       }
 
-      const gL = Math.sqrt(0.5 * (1.0 - t.pan));
-      const gR = Math.sqrt(0.5 * (1.0 + t.pan));
+      const gL = Math.sqrt(0.5 * (1.0 - t.curPan));
+      const gR = Math.sqrt(0.5 * (1.0 + t.curPan));
       outL += s * t.gain * gL;
       outR += s * t.gain * gR;
     }
@@ -606,12 +692,16 @@ class MasterPerfFx {
   }
 
   readInterp(buf, pos) {
-    let p = pos % this.bufSize;
-    if (p < 0) p += this.bufSize;
+    const s = this.bufSize;
+    let p = pos % s;
+    if (p < 0) p += s;
     const i0 = Math.floor(p);
-    const i1 = (i0 + 1) % this.bufSize;
-    const frac = p - i0;
-    return buf[i0] + (buf[i1] - buf[i0]) * frac;
+    const im1 = (i0 - 1 + s) % s;
+    const i1 = (i0 + 1) % s;
+    const i2 = (i0 + 2) % s;
+    const f = p - i0;
+    const a = buf[im1], b = buf[i0], c = buf[i1], d = buf[i2];
+    return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - d + f * (3 * (b - c) + d - a)));
   }
 
   process(inL, inR) {
@@ -638,10 +728,10 @@ class MasterPerfFx {
       const idx = (this.repStart + this.repPos) % this.bufSize;
       outL = this.bufL[idx];
       outR = this.bufR[idx];
-      // Clickless 64-sample edge micro-window
+      // Clickless 64-sample cosine edge micro-window
       const edge = Math.min(this.repPos, this.repLen - 1 - this.repPos);
       if (edge < 64) {
-        const win = edge / 64.0;
+        const win = 0.5 - 0.5 * Math.cos(Math.PI * (edge / 64.0));
         outL *= win;
         outR *= win;
       }
@@ -652,20 +742,25 @@ class MasterPerfFx {
       this.tapeReadPos = (this.tapeReadPos + this.tapeRate) % this.bufSize;
     }
 
-    if (Math.abs(this.curFilter) > 0.015) {
+    const absFilt = Math.abs(this.curFilter);
+    if (absFilt > 0.005) {
+      const fBlend = clamp((absFilt - 0.005) / 0.06, 0, 1);
+      let fL, fR;
       if (this.curFilter < 0) {
         const amt = -this.curFilter;
         const hz = 160 * Math.pow(85, 1.0 - amt);
-        const q = 0.8 + amt * 3.2;
-        outL = this.svfL.process(outL, hz, q, this.sr).low;
-        outR = this.svfR.process(outR, hz, q, this.sr).low;
+        const q = 0.8 + amt * 3.0;
+        fL = this.svfL.process(outL, hz, q, this.sr).low;
+        fR = this.svfR.process(outR, hz, q, this.sr).low;
       } else {
         const amt = this.curFilter;
         const hz = 55 * Math.pow(110, amt);
-        const q = 0.8 + amt * 2.8;
-        outL = this.svfL.process(outL, hz, q, this.sr).high;
-        outR = this.svfR.process(outR, hz, q, this.sr).high;
+        const q = 0.8 + amt * 2.6;
+        fL = this.svfL.process(outL, hz, q, this.sr).high;
+        fR = this.svfR.process(outR, hz, q, this.sr).high;
       }
+      outL += (fL - outL) * fBlend;
+      outR += (fR - outR) * fBlend;
     }
 
     const want = this.isEngaged() ? 1.0 : 0.0;
@@ -685,6 +780,26 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     this.dc = Array.from({ length: NUM_LINES }, () => new DCBlock());
     this.allpassState = new Float32Array(NUM_LINES);
     this.lineEnergy = new Float32Array(NUM_LINES);
+    this.fdnY = new Float32Array(NUM_LINES);
+    this.fdnMixed = new Float32Array(NUM_LINES);
+
+    // 2-stage stereo Schroeder allpass input diffuser (eliminates metallic slapback on sharp drum transients)
+    this.diffL1 = new SchroederAllpass(Math.round(this.sr * 0.0047), 0.52);
+    this.diffL2 = new SchroederAllpass(Math.round(this.sr * 0.0079), 0.48);
+    this.diffR1 = new SchroederAllpass(Math.round(this.sr * 0.0053), 0.52);
+    this.diffR2 = new SchroederAllpass(Math.round(this.sr * 0.0087), 0.48);
+
+    // 125 Hz HPF on FDN reverb send so Haecceity dry sub-bass stays tight & punchy
+    this.sendHpCoeff = 1.0 - Math.exp(-TAU * 125 / this.sr);
+    this.sendHpL = 0;
+    this.sendHpR = 0;
+
+    // Subtle incommensurate LFO modulation across the 8 FDN lines to break up metallic standing modes
+    this.fdnLfoPhase = new Float32Array([0.0, 0.13, 0.27, 0.41, 0.53, 0.67, 0.79, 0.91]);
+    this.fdnLfoInc = new Float32Array([
+      0.19 / this.sr, 0.23 / this.sr, 0.29 / this.sr, 0.31 / this.sr,
+      0.37 / this.sr, 0.41 / this.sr, 0.43 / this.sr, 0.47 / this.sr,
+    ]);
 
     this.targetDelaySamp = new Float32Array(NUM_LINES).fill(this.sr * 0.022);
     this.curDelaySamp = new Float32Array(NUM_LINES).fill(this.sr * 0.022);
@@ -728,7 +843,10 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     this.recIdx = 0;
 
     this.chamberGain = 0.14;
+    this.curChamberGain = 0.14;
     this.masterGain = 0.90;
+    this.curMasterGain = 0.90;
+    this.gainSlew = 1.0 - Math.exp(-1.0 / (this.sr * 0.015));
     this.autoErode = true;
     this.erodeThreshold = 0.28;
 
@@ -794,8 +912,13 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
         break;
       }
       case 'mixParam':
-        if (msg.key === 'chamberGain') this.chamberGain = clamp(msg.value, 0, 0.85);
-        else if (msg.key === 'masterGain') this.masterGain = clamp(msg.value, 0, 1.2);
+        if (msg.key === 'chamberGain') {
+          this.chamberGain = clamp(msg.value, 0, 0.85);
+          if (!this.playing) this.curChamberGain = this.chamberGain;
+        } else if (msg.key === 'masterGain') {
+          this.masterGain = clamp(msg.value, 0, 1.2);
+          if (!this.playing) this.curMasterGain = this.masterGain;
+        }
         break;
       case 'erodeConfig':
         if (typeof msg.enabled === 'boolean') this.autoErode = msg.enabled;
@@ -857,11 +980,14 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
     const envRel = 1.0 - Math.exp(-1.0 / (this.sr * 0.14));
     const bridgeRel = Math.exp(-1.0 / (this.sr * 0.55));
 
-    const y = new Float32Array(NUM_LINES);
-    const baseWet = clamp(this.chamberGain, 0, 0.85);
+    const y = this.fdnY;
+    const mixed = this.fdnMixed;
     const frozen = this.chamberFreeze;
+    const modDepthSamp = (frozen ? 0.00012 : 0.00022) * this.sr;
 
     for (let i = 0; i < blockLen; i++) {
+      this.curChamberGain += (this.chamberGain - this.curChamberGain) * this.gainSlew;
+      this.curMasterGain += (this.masterGain - this.curMasterGain) * this.gainSlew;
       this.curProximity += (this.targetProximity - this.curProximity) * slewParam;
       this.curSkew += (this.targetSkew - this.curSkew) * slewParam;
       this.curEnclosure += (this.targetEnclosure - this.curEnclosure) * slewParam;
@@ -871,6 +997,12 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const sendL = inL ? inL[i] : 0;
       const sendR = inR ? inR[i] : 0;
 
+      // High-pass dry send at ~125 Hz before entering FDN so reverb tails stay spacious & never muddy sub-bass
+      this.sendHpL += (sendL - this.sendHpL) * this.sendHpCoeff;
+      this.sendHpR += (sendR - this.sendHpR) * this.sendHpCoeff;
+      const hpSendL = sendL - this.sendHpL;
+      const hpSendR = sendR - this.sendHpR;
+
       const [wL, wR] = this.weaponFoley.process();
       const [fL, fR] = this.footsteps.process();
       const [eL, eR] = this.enemyAudio.process();
@@ -878,8 +1010,11 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
 
       // When Chamber Freeze is active, close input gate and sustain infinite crystalline reflections!
       const excGate = frozen ? 0.0 : 1.0;
-      const excL = (sendL * 0.36 + wL * 0.55 + fL * 0.65 + tL * 0.45) * excGate;
-      const excR = (sendR * 0.36 + wR * 0.55 + fR * 0.65 + tR * 0.45) * excGate;
+      const rawExcL = (hpSendL * 0.42 + wL * 0.55 + fL * 0.65 + tL * 0.45) * excGate;
+      const rawExcR = (hpSendR * 0.42 + wR * 0.55 + fR * 0.65 + tR * 0.45) * excGate;
+      // 2-stage stereo allpass diffusion smears sharp drum transients into lush room reflections
+      const excL = this.diffL2.process(this.diffL1.process(rawExcL));
+      const excR = this.diffR2.process(this.diffR1.process(rawExcR));
 
       for (let k = 0; k < NUM_LINES; k++) {
         this.curDelaySamp[k] += (this.targetDelaySamp[k] - this.curDelaySamp[k]) * slewDelay;
@@ -888,7 +1023,9 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
         this.curDrive[k] += (this.targetDrive[k] - this.curDrive[k]) * slewParam;
         this.curShimmer[k] += (this.targetShimmer[k] - this.curShimmer[k]) * slewParam;
 
-        let s = this.delays[k].read(this.curDelaySamp[k]);
+        this.fdnLfoPhase[k] = (this.fdnLfoPhase[k] + this.fdnLfoInc[k]) % 1.0;
+        const modDelay = this.curDelaySamp[k] + Math.sin(TAU * this.fdnLfoPhase[k]) * modDepthSamp;
+        let s = this.delays[k].read(modDelay);
         const effDamp = frozen ? Math.max(this.curDamp[k], 0.58) : this.curDamp[k];
         this.lp[k] += (s - this.lp[k]) * effDamp;
         s = this.lp[k];
@@ -912,15 +1049,19 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
       const b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
       const invS8 = 0.35355339;
-      const mixed = [
-        (b0 + b4) * invS8, (b1 + b5) * invS8, (b2 + b6) * invS8, (b3 + b7) * invS8,
-        (b0 - b4) * invS8, (b1 - b5) * invS8, (b2 - b6) * invS8, (b3 - b7) * invS8,
-      ];
+      mixed[0] = (b0 + b4) * invS8; mixed[1] = (b1 + b5) * invS8;
+      mixed[2] = (b2 + b6) * invS8; mixed[3] = (b3 + b7) * invS8;
+      mixed[4] = (b0 - b4) * invS8; mixed[5] = (b1 - b5) * invS8;
+      mixed[6] = (b2 - b6) * invS8; mixed[7] = (b3 - b7) * invS8;
 
       for (let k = 0; k < NUM_LINES; k++) {
         const inj = (k & 1) === 0 ? excL : excR;
         const fb = frozen ? 0.9965 : this.curFb[k];
-        const fbSig = fastTanh(mixed[k] * fb + inj * 0.34);
+        const rawFb = mixed[k] * fb + inj * 0.34;
+        const drv = this.curDrive[k];
+        const fbSig = drv > 0.05
+          ? softClipCeiling(fastTanh(rawFb * (1.0 + drv * 0.85)) / (1.0 + drv * 0.55), 0.88, 0.98)
+          : softClipCeiling(rawFb, 0.85, 0.98);
         this.delays[k].write(fbSig);
       }
 
@@ -929,22 +1070,29 @@ class SdfChamberProcessor extends AudioWorkletProcessor {
       const chL = (y[0] + y[2] - y[4] + y[6]) * 0.36 * skewL;
       const chR = (y[1] - y[3] + y[5] + y[7]) * 0.36 * skewR;
 
+      const baseWet = clamp(this.curChamberGain, 0, 0.85);
       const freezeBoost = frozen ? 0.36 : 0.0;
       const wetReturn = clamp(baseWet * (0.60 + this.curEnclosure * 0.45 + this.curMorphWash * 0.40 + this.bridgeBoost * 0.45) + freezeBoost, 0, 0.85);
-      const spatialL = fastTanh(this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45 + eL * 0.65 + tL * 0.72) * this.masterGain);
-      const spatialR = fastTanh(this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45 + eR * 0.65 + tR * 0.72) * this.masterGain);
+      const spatialRawL = this.outDcL.process(chL * wetReturn + wL * 0.45 + fL * 0.45 + eL * 0.65 + tL * 0.72) * this.curMasterGain;
+      const spatialRawR = this.outDcR.process(chR * wetReturn + wR * 0.45 + fR * 0.45 + eR * 0.65 + tR * 0.72) * this.curMasterGain;
+      const spatialL = softClipCeiling(spatialRawL, 0.86, 0.98);
+      const spatialR = softClipCeiling(spatialRawR, 0.86, 0.98);
 
       // Process Master Performance FX on combined mix; crossfade in ONLY when engaged!
       const [fxL, fxR, fxBlend] = this.perfFx.process(sendL + spatialL, sendR + spatialR);
-      const finalL = fastTanh(spatialL * (1.0 - fxBlend) + fxL * fxBlend);
-      const finalR = fastTanh(spatialR * (1.0 - fxBlend) + fxR * fxBlend);
+      const finalL = fxBlend > 0.001
+        ? softClipCeiling(spatialL * (1.0 - fxBlend) + fxL * fxBlend, 0.90, 0.992)
+        : spatialL;
+      const finalR = fxBlend > 0.001
+        ? softClipCeiling(spatialR * (1.0 - fxBlend) + fxR * fxBlend, 0.90, 0.992)
+        : spatialR;
 
       outL[i] = finalL;
       outR[i] = finalR;
 
       if (this.recording) {
-        const fullL = clamp(sendL * (1.0 - fxBlend) + finalL, -1, 1);
-        const fullR = clamp(sendR * (1.0 - fxBlend) + finalR, -1, 1);
+        const fullL = softClipCeiling(sendL * (1.0 - fxBlend) + finalL, 0.92, 0.992);
+        const fullR = softClipCeiling(sendR * (1.0 - fxBlend) + finalR, 0.92, 0.992);
         this.recBufL[this.recIdx] = fullL;
         this.recBufR[this.recIdx] = fullR;
         this.recDryL[this.recIdx] = clamp(sendL, -1, 1);

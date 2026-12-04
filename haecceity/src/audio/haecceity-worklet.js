@@ -22,6 +22,45 @@ function fastTanh(x) {
   return Math.tanh(x);
 }
 
+function polyBlep(t, dt) {
+  if (dt <= 0) return 0;
+  if (t < dt) {
+    const x = t / dt;
+    return x + x - x * x - 1.0;
+  }
+  if (t > 1.0 - dt) {
+    const x = (t - 1.0) / dt;
+    return x * x + x + x + 1.0;
+  }
+  return 0.0;
+}
+
+function blepSaw(phase, dt) {
+  const d = dt > 0.45 ? 0.45 : dt;
+  return (2.0 * phase - 1.0) - polyBlep(phase, d);
+}
+
+function blepPulse(phase, pw, dt) {
+  const d = dt > 0.45 ? 0.45 : dt;
+  const w = clamp(pw, 0.05, 0.95);
+  let y = phase < w ? 1.0 : -1.0;
+  y += polyBlep(phase, d);
+  let shifted = phase + 1.0 - w;
+  if (shifted >= 1.0) shifted -= 1.0;
+  y -= polyBlep(shifted, d);
+  return y;
+}
+
+function softClipCeiling(x, thresh = 0.92, ceiling = 0.992) {
+  if (!Number.isFinite(x)) return 0;
+  const ax = Math.abs(x);
+  if (ax <= thresh) return x;
+  const span = ceiling - thresh;
+  const over = (ax - thresh) / span;
+  const shaped = thresh + span * (over / (1.0 + over));
+  return x >= 0 ? shaped : -shaped;
+}
+
 function idmHash(a, b, c, d) {
   let h = (Math.imul(a >>> 0, 0x9e3779b1) +
            Math.imul(b >>> 0, 0x85ebca77) +
@@ -50,13 +89,18 @@ class SVF {
   constructor() {
     this.ic1eq = 0;
     this.ic2eq = 0;
+    this.out = { low: 0, band: 0, high: 0 };
   }
   reset() {
     this.ic1eq = 0;
     this.ic2eq = 0;
   }
   process(v0, cutoffHz, q, sr) {
-    if (!Number.isFinite(v0)) return { low: 0, band: 0, high: 0 };
+    const o = this.out;
+    if (!Number.isFinite(v0)) {
+      o.low = 0; o.band = 0; o.high = 0;
+      return o;
+    }
     const fc = clamp(Number.isFinite(cutoffHz) ? cutoffHz : 1000, 20, sr * 0.44);
     const k = 1 / Math.max(0.25, Number.isFinite(q) ? q : 0.7);
     const g = Math.tan(Math.PI * fc / sr);
@@ -71,9 +115,13 @@ class SVF {
     if (!Number.isFinite(this.ic1eq) || !Number.isFinite(this.ic2eq)) {
       this.ic1eq = 0;
       this.ic2eq = 0;
-      return { low: 0, band: 0, high: 0 };
+      o.low = 0; o.band = 0; o.high = 0;
+      return o;
     }
-    return { low: v2, band: v1, high: v0 - k * v1 - v2 };
+    o.low = v2;
+    o.band = v1;
+    o.high = v0 - k * v1 - v2;
+    return o;
   }
 }
 
@@ -146,13 +194,18 @@ class FxFilter {
   constructor() {
     this.ic1 = 0;
     this.ic2 = 0;
+    this.out = { low: 0, mid: 0, high: 0 };
   }
   reset() {
     this.ic1 = 0;
     this.ic2 = 0;
   }
   process(x, hz, resonance, sr) {
-    if (!Number.isFinite(x)) return { low: 0, mid: 0, high: 0 };
+    const o = this.out;
+    if (!Number.isFinite(x)) {
+      o.low = 0; o.mid = 0; o.high = 0;
+      return o;
+    }
     const fc = clamp(Number.isFinite(hz) ? hz : 1000, 20, sr * 0.40);
     const g = Math.tan(Math.PI * fc / sr);
     const k = 2 - 1.94 * clamp(Number.isFinite(resonance) ? resonance : 0.302, 0, 0.96);
@@ -164,9 +217,13 @@ class FxFilter {
     if (!Number.isFinite(this.ic1) || !Number.isFinite(this.ic2)) {
       this.ic1 = 0;
       this.ic2 = 0;
-      return { low: 0, mid: 0, high: 0 };
+      o.low = 0; o.mid = 0; o.high = 0;
+      return o;
     }
-    return { low: v2, mid: v1, high: x - k * v1 - v2 };
+    o.low = v2;
+    o.mid = v1;
+    o.high = x - k * v1 - v2;
+    return o;
   }
 }
 
@@ -210,6 +267,9 @@ class PsychoUnit {
     this.ears = new StereoHistory(Math.max(128, Math.ceil(sr * 0.01)));
     this.env = 0;
     this.airEnv = [0, 0];
+    this.airPrevBand = [0, 0];
+    this.curWet = 0;
+    this.wetSlew = 1 - Math.exp(-1 / (sr * 0.015));
     this.cutLp = [0, 0];
     this.shadowX = [0, 0];
     this.shadowY = [0, 0];
@@ -247,8 +307,13 @@ class PsychoUnit {
 
   process(inL, inR) {
     const p = this.params;
-    const wet = clamp(p.wet, 0, 1);
-    if (wet <= 0.005) return [inL, inR];
+    const targetWet = clamp(p.wet, 0, 1);
+    this.curWet += (targetWet - this.curWet) * this.wetSlew;
+    const wet = this.curWet;
+    if (wet <= 0.002 && targetWet <= 0.002) {
+      this.curWet = 0;
+      return [inL, inR];
+    }
 
     const sr = this.sr;
     const a = clamp(p.amount, 0, 1);
@@ -290,7 +355,7 @@ class PsychoUnit {
       const drive = clamp(clamp(p.p5, 0, 1) * (0.6 + 0.4 * inten), 0, 1);
       const mix = 5.5 * clamp(p.p6, 0, 1) * inten;
       const inHp = Math.max(300, hz * 0.32);
-      const inLp = Math.min(hz * 3.2, sr * 0.23);
+      const inLp = Math.min(hz * 2.0, sr * 0.16);
       const kr = 1 - Math.exp(-1 / (sr * 0.002));
       const kf = 1 - Math.exp(-1 / (sr * 0.04));
       const ins = [inL, inR];
@@ -301,13 +366,20 @@ class PsychoUnit {
         const r2 = band * band;
         this.airEnv[c] += (r2 - this.airEnv[c]) * (r2 > this.airEnv[c] ? kr : kf);
         const scale = Math.sqrt(this.airEnv[c]) * 1.15 + 1e-5;
-        const u = clamp(band / scale, -1, 1);
-        const u2 = u * u;
-        const t2 = 2 * u2 - 1;
-        const t4 = -(8 * u2 * u2 - 8 * u2 + 1);
-        const t3 = -(u * (4 * u2 - 3));
-        const t5 = u * (16 * u2 * u2 - 20 * u2 + 5);
-        const h = right ? (1 - drive) * t3 + drive * t5 : (1 - drive) * t2 + drive * t4;
+        // 2x oversampled Chebyshev harmonic excitation to prevent Nyquist foldover fizz
+        const midBand = 0.5 * (this.airPrevBand[c] + band);
+        this.airPrevBand[c] = band;
+        let hSum = 0;
+        for (let os = 0; os < 2; os++) {
+          const u = clamp((os === 0 ? midBand : band) / scale, -1, 1);
+          const u2 = u * u;
+          const t2 = 2 * u2 - 1;
+          const t4 = -(8 * u2 * u2 - 8 * u2 + 1);
+          const t3 = -(u * (4 * u2 - 3));
+          const t5 = u * (16 * u2 * u2 - 20 * u2 + 5);
+          hSum += right ? (1 - drive) * t3 + drive * t5 : (1 - drive) * t2 + drive * t4;
+        }
+        const h = hSum * 0.5;
         const [, hi] = this.airOut[c].split(h * scale, hz, sr);
         outs[c] = ins[c] + mix * hi;
       }
@@ -1581,6 +1653,12 @@ class KickEngine {
     this.screechFilter = new SVF();
     this.tokFilter = new SVF();
     this.dc = new DCBlock();
+    this.prevSig1 = 0;
+    this.prevSig2 = 0;
+    this.prevOut = 0;
+    this.fadeOut = 0;
+    this.fadeEnv = 0;
+    this.fadeCoeff = Math.exp(-1 / (sr * 0.002));
     this.params = { ...KICK_RECIPES[0], recipe: 0 };
   }
 
@@ -1610,12 +1688,18 @@ class KickEngine {
   }
 
   trigger(velocity = 1.0) {
+    if (this.active) {
+      this.fadeOut = this.prevOut;
+      this.fadeEnv = 1.0;
+    }
     this.active = true;
     this.age = 0;
     this.vel = clamp(velocity, 0.1, 1.3);
     this.phase = 0;
     this.subPhase = 0;
     this.clickPhase = 0;
+    this.prevSig1 = 0;
+    this.prevSig2 = 0;
     this.preFilter.reset();
     this.screechFilter.reset();
     this.tokFilter.reset();
@@ -1627,17 +1711,27 @@ class KickEngine {
   }
 
   process() {
-    if (!this.active) return 0;
+    if (!this.active) {
+      if (this.fadeEnv > 1e-4) {
+        this.fadeEnv *= this.fadeCoeff;
+        return this.fadeOut * this.fadeEnv;
+      }
+      this.prevOut = 0;
+      return 0;
+    }
     const p = this.params;
     const tMs = (this.age / this.sr) * 1000.0;
-    if (tMs > p.decayMs + 40) {
+    const endMs = p.decayMs + 40;
+    if (tMs > endMs) {
       this.active = false;
+      this.prevOut = 0;
       return 0;
     }
 
     const envDrop = Math.exp(-5.0 * tMs / Math.max(2, p.dropMs));
     const envGlide = Math.exp(-3.0 * tMs / Math.max(8, p.glideMs));
-    const ampEnv = Math.exp(-2.4 * Math.pow(tMs / Math.max(30, p.decayMs), 1.35)) * Math.min(1, tMs / 0.35);
+    const tailFade = clamp((endMs - tMs) / 12.0, 0, 1);
+    const ampEnv = Math.exp(-2.4 * Math.pow(tMs / Math.max(30, p.decayMs), 1.35)) * Math.min(1, tMs / 0.35) * tailFade;
 
     const baseHz = 440 * Math.pow(2, (p.pitchMidi - 69) / 12);
     const semiOffset = p.drop * envDrop + p.glide * envGlide;
@@ -1654,7 +1748,7 @@ class KickEngine {
 
     let trans = 0;
     if (tMs < p.clickMs * 3.5) {
-      const cEnv = Math.exp(-4.0 * tMs / Math.max(1.5, p.clickMs));
+      const cEnv = Math.exp(-4.0 * tMs / Math.max(1.5, p.clickMs)) * Math.min(1, tMs / 0.25);
       if (p.clickType === 0) {
         this.clickPhase = (this.clickPhase + p.clickHz / this.sr) % 1.0;
         trans = Math.sin(TAU * this.clickPhase) * cEnv * 0.75;
@@ -1670,18 +1764,31 @@ class KickEngine {
     }
 
     let sig = this.preFilter.process(osc * ampEnv, p.cutoff, 0.8, this.sr).low;
+    // 2x oversampled dual-stage saturation for punchy, alias-free kick drive
     const g1 = 1.0 + p.drive1 * 14.0;
-    sig = fastTanh((sig + p.bias * 0.35 * ampEnv) * g1) - fastTanh(p.bias * 0.35 * ampEnv);
+    const b1 = p.bias * 0.35 * ampEnv;
+    const b1Tanh = fastTanh(b1 * g1);
+    const mid1 = 0.5 * (this.prevSig1 + sig);
+    this.prevSig1 = sig;
+    sig = 0.5 * (fastTanh((mid1 + b1) * g1) + fastTanh((sig + b1) * g1)) - b1Tanh;
 
     if (p.screechQ > 0.75) {
       sig += this.screechFilter.process(sig, p.screechHz, p.screechQ, this.sr).band * 0.55;
     }
 
     const g2 = 1.0 + p.drive2 * 9.0;
-    sig = fastTanh((sig + trans * 0.45) * g2);
+    const in2 = sig + trans * 0.45;
+    const mid2 = 0.5 * (this.prevSig2 + in2);
+    this.prevSig2 = in2;
+    sig = 0.5 * (fastTanh(mid2 * g2) + fastTanh(in2 * g2));
     const directSub = Math.sin(TAU * this.subPhase) * p.sub * ampEnv * 0.85;
 
-    const out = this.dc.process((sig * 0.62 + directSub + trans * 0.25) * p.gain * this.vel);
+    let out = this.dc.process((sig * 0.62 + directSub + trans * 0.25) * p.gain * this.vel);
+    if (this.fadeEnv > 1e-4) {
+      this.fadeEnv *= this.fadeCoeff;
+      out += this.fadeOut * this.fadeEnv;
+    }
+    this.prevOut = out;
     this.age++;
     return clamp(out, -1.2, 1.2);
   }
@@ -1719,11 +1826,26 @@ class DrumVoice {
     this.modPhase = 0;
     this.rng = 0x1234567;
     this.svf = new SVF();
+    this.svf2 = new SVF();
+    this.ksDc = new DCBlock();
     this.ksBuf = new Float32Array(2048);
     this.ksLen = 256;
     this.ksIdx = 0;
     this.ksLast = 0;
     this.decaySamples = 4000;
+    this.choking = false;
+    this.chokeEnv = 1.0;
+    this.chokeCoeff = Math.exp(-1 / (sr * 0.003));
+    this.lastOutL = 0;
+    this.lastOutR = 0;
+    this.fadeOutL = 0;
+    this.fadeOutR = 0;
+    this.fadeEnv = 0;
+    this.fadeCoeff = Math.exp(-1 / (sr * 0.0022));
+  }
+
+  choke() {
+    if (this.active) this.choking = true;
   }
 
   nextNoise() {
@@ -1732,7 +1854,14 @@ class DrumVoice {
   }
 
   trigger(kit, slot, vel, seedOffset = 0, pitchSemi = 0) {
+    if (this.active) {
+      this.fadeOutL = this.lastOutL;
+      this.fadeOutR = this.lastOutR;
+      this.fadeEnv = 1.0;
+    }
     this.active = true;
+    this.choking = false;
+    this.chokeEnv = 1.0;
     this.kit = kit;
     this.slot = slot;
     this.vel = vel;
@@ -1742,6 +1871,9 @@ class DrumVoice {
     this.modPhase = 0;
     this.rng = (0x9e3779b1 ^ (slot * 7919) ^ (kit * 3571) ^ seedOffset) >>> 0 || 1;
     this.svf.reset();
+    this.svf2.reset();
+    this.ksDc.x1 = 0;
+    this.ksDc.y1 = 0;
 
     const pans = [-0.05, 0.08, -0.24, 0.30, -0.36, 0.20, -0.28, 0.38];
     this.pan = pans[slot % 8];
@@ -1765,15 +1897,39 @@ class DrumVoice {
   }
 
   process() {
-    if (!this.active) return [0, 0];
-    if (this.age > this.decaySamples * 1.4) {
-      this.active = false;
+    if (!this.active) {
+      if (this.fadeEnv > 1e-4) {
+        this.fadeEnv *= this.fadeCoeff;
+        return [this.fadeOutL * this.fadeEnv, this.fadeOutR * this.fadeEnv];
+      }
+      this.lastOutL = 0;
+      this.lastOutR = 0;
       return [0, 0];
+    }
+    const maxAge = this.decaySamples * 1.4;
+    if (this.age > maxAge) {
+      this.active = false;
+      this.choking = false;
+      this.lastOutL = 0;
+      this.lastOutR = 0;
+      return [0, 0];
+    }
+
+    if (this.choking) {
+      this.chokeEnv *= this.chokeCoeff;
+      if (this.chokeEnv < 1e-4) {
+        this.active = false;
+        this.choking = false;
+        this.lastOutL = 0;
+        this.lastOutR = 0;
+        return [0, 0];
+      }
     }
 
     const t = this.age / this.sr;
     const norm = this.age / Math.max(1, this.decaySamples);
-    const env = Math.exp(-3.4 * norm) * Math.min(1, this.age / 14);
+    const tailFade = clamp((maxAge - this.age) / Math.max(24, this.sr * 0.008), 0, 1);
+    const env = Math.exp(-3.4 * norm) * Math.min(1, this.age / 14) * tailFade * this.chokeEnv;
     const n = this.nextNoise();
     const pm = this.pitchMul;
     let s = 0;
@@ -1792,9 +1948,11 @@ class DrumVoice {
         const burst = ((this.age % 310) < 120 && t < 0.025) ? 1.2 : 0.7;
         s = this.svf.process(n * burst, 1850 * pm, 2.2, this.sr).band * env * 1.3;
       } else if (this.slot === 3 || this.slot === 4) {
-        this.phase = (this.phase + (3210 * pm) / this.sr) % 1;
-        this.modPhase = (this.modPhase + (4780 * pm) / this.sr) % 1;
-        const sq = (this.phase < 0.5 ? 1 : -1) * (this.modPhase < 0.5 ? 1 : -1);
+        const dt1 = clamp((3210 * pm) / this.sr, 0.001, 0.44);
+        const dt2 = clamp((4780 * pm) / this.sr, 0.001, 0.44);
+        this.phase = (this.phase + dt1) % 1;
+        this.modPhase = (this.modPhase + dt2) % 1;
+        const sq = blepPulse(this.phase, 0.5, dt1) * blepPulse(this.modPhase, 0.5, dt2);
         s = this.svf.process(sq * 0.4 + n * 0.7, (this.slot === 3 ? 7400 : 5800) * pm, 1.6, this.sr).high * env;
       } else if (this.slot === 5) {
         this.phase = (this.phase + (890 * pm) / this.sr) % 1;
@@ -1807,7 +1965,7 @@ class DrumVoice {
         s = (4 * x * x * x - 3 * x) * 0.55 * env + x * 0.5 * env;
       } else {
         const prev = this.ksBuf[this.ksIdx];
-        const next = 0.985 * 0.5 * (prev + this.ksLast);
+        const next = this.ksDc.process(0.985 * 0.5 * (prev + this.ksLast));
         this.ksLast = prev;
         this.ksBuf[this.ksIdx] = next;
         this.ksIdx = (this.ksIdx + 1) % this.ksLen;
@@ -1842,7 +2000,7 @@ class DrumVoice {
     } else if (this.kit === 2) {
       const damp = this.slot >= 3 && this.slot <= 4 ? 0.96 : 0.992;
       const cur = this.ksBuf[this.ksIdx];
-      const lp = 0.5 * (cur + this.ksLast);
+      const lp = this.ksDc.process(0.5 * (cur + this.ksLast));
       this.ksLast = cur;
       this.ksBuf[this.ksIdx] = damp * lp;
       this.ksIdx = (this.ksIdx + 1) % this.ksLen;
@@ -1939,7 +2097,7 @@ class DrumVoice {
     } else if (this.kit === 9) {
       // 9: Comb Needle / Buffer Glitch (pitched KS comb zaps + FM stutter grains)
       const cur = this.ksBuf[this.ksIdx];
-      const lp = 0.5 * (cur + this.ksLast);
+      const lp = this.ksDc.process(0.5 * (cur + this.ksLast));
       this.ksLast = cur;
       this.ksBuf[this.ksIdx] = 0.968 * lp;
       this.ksIdx = (this.ksIdx + 1) % this.ksLen;
@@ -1955,7 +2113,7 @@ class DrumVoice {
       } else if (this.slot === 1 || this.slot === 2) {
         const f = (195 + 110 * Math.exp(-t * 70)) * pm;
         this.phase = (this.phase + f / this.sr) % 1;
-        const wires = this.svf.process(n, 3200 * pm, 1.3, this.sr).high * 0.95 + this.svf.process(n, 1650 * pm, 2.0, this.sr).band * 0.7;
+        const wires = this.svf.process(n, 3200 * pm, 1.3, this.sr).high * 0.95 + this.svf2.process(n, 1650 * pm, 2.0, this.sr).band * 0.7;
         s = fastTanh((Math.sin(TAU * this.phase) * 0.55 + wires) * (this.slot === 1 ? 1.8 : 1.15)) * env;
       } else if (this.slot === 3 || this.slot === 4) {
         s = this.svf.process(n, (this.slot === 3 ? 7800 : 5400) * pm, 1.4, this.sr).high * env * 1.15;
@@ -1974,7 +2132,7 @@ class DrumVoice {
       const f = [44, 142, 260, 2900, 2100, 510, 74, 880][this.slot] * pm;
       this.phase = (this.phase + (f * (1 + 0.9 * Math.exp(-t * 50))) / this.sr) % 1;
       const thud = this.svf.process(Math.sin(TAU * this.phase) + n * 0.35, f * 2.4, 1.8, this.sr).low;
-      const snap = this.svf.process(n, f * 2.0, 2.4, this.sr).band * Math.exp(-t * 65);
+      const snap = this.svf2.process(n, f * 2.0, 2.4, this.sr).band * Math.exp(-t * 65);
       s = fastTanh((thud * 1.4 + snap * 0.9) * 1.5) * env;
     }
 
@@ -1982,7 +2140,16 @@ class DrumVoice {
     this.age++;
     const gL = Math.cos((this.pan * 0.5 + 0.5) * Math.PI * 0.5);
     const gR = Math.sin((this.pan * 0.5 + 0.5) * Math.PI * 0.5);
-    return [s * gL, s * gR];
+    let oL = s * gL;
+    let oR = s * gR;
+    if (this.fadeEnv > 1e-4) {
+      this.fadeEnv *= this.fadeCoeff;
+      oL += this.fadeOutL * this.fadeEnv;
+      oR += this.fadeOutR * this.fadeEnv;
+    }
+    this.lastOutL = oL;
+    this.lastOutR = oR;
+    return [oL, oR];
   }
 }
 
@@ -2002,6 +2169,8 @@ class IdmUnit {
     this.toneR = new SVF();
     this.softL = new SVF();
     this.softR = new SVF();
+    this.combDcL = new DCBlock();
+    this.combDcR = new DCBlock();
 
     this.ka = 1 - Math.exp(-1 / (sr * 0.0005));
     this.kr = 1 - Math.exp(-1 / (sr * 0.012));
@@ -2352,7 +2521,7 @@ class IdmUnit {
     }
 
     this.gain += ((silent ? 0 : 1) - this.gain) * this.kg;
-    const src = off <= 0 ? [inL, inR] : this.history.read(off);
+    const src = off <= 0 ? [inL, inR] : this.history.readCubic(off);
     let yL = src[0];
     let yR = src[1];
 
@@ -2373,8 +2542,8 @@ class IdmUnit {
         this.pitchPhase -= Math.floor(this.pitchPhase);
         let ph = this.pitchPhase + 0.5;
         ph -= Math.floor(ph);
-        const u0 = this.history.read(off + 8 + this.pitchPhase * this.span);
-        const u1 = this.history.read(off + 8 + ph * this.span);
+        const u0 = this.history.readCubic(off + 8 + this.pitchPhase * this.span);
+        const u1 = this.history.readCubic(off + 8 + ph * this.span);
         const w = 0.5 - 0.5 * Math.cos(TAU * this.pitchPhase);
         const mix = body * this.lift;
         yL += (u0[0] * w + u1[0] * (1 - w) - yL) * mix;
@@ -2407,8 +2576,8 @@ class IdmUnit {
       this.combDampR += (this.combR[at] - this.combDampR) * 0.5;
       if (Math.abs(this.combDampL) < 1e-12) this.combDampL = 0;
       if (Math.abs(this.combDampR) < 1e-12) this.combDampR = 0;
-      this.combL[this.combCursor] = fastTanh(exL + this.combDampL * this.combFb);
-      this.combR[this.combCursor] = fastTanh(exR + this.combDampR * this.combFb);
+      this.combL[this.combCursor] = fastTanh(this.combDcL.process(exL + this.combDampL * this.combFb));
+      this.combR[this.combCursor] = fastTanh(this.combDcR.process(exR + this.combDampR * this.combFb));
       this.combCursor = (this.combCursor + 1) % 4096;
       wetL += this.combDampL * this.gain;
       wetR += this.combDampR * this.gain;
@@ -2416,15 +2585,16 @@ class IdmUnit {
 
     if (this.ghost > 0) {
       const ge = Math.min(1, this.since / (this.sr * 0.002)) * clamp(1 - this.since / len, 0, 1) * this.ghost;
-      const gh = this.history.read(this.ghostLag);
+      const gh = this.history.readCubic(this.ghostLag);
       wetL += this.softL.process(gh[0], 5500, 0.7, this.sr).low * ge * this.gain * (1 - this.ghostPan);
       wetR += this.softR.process(gh[1], 5500, 0.7, this.sr).low * ge * this.gain * (1 + this.ghostPan);
     }
 
     if (this.transition < 1) {
-      this.transition = Math.min(1, this.transition + 1 / (this.sr * 0.0015));
-      wetL = this.transitionL + (wetL - this.transitionL) * this.transition;
-      wetR = this.transitionR + (wetR - this.transitionR) * this.transition;
+      this.transition = Math.min(1, this.transition + 1 / (this.sr * 0.0018));
+      const tg = 0.5 - 0.5 * Math.cos(Math.PI * this.transition);
+      wetL = this.transitionL + (wetL - this.transitionL) * tg;
+      wetR = this.transitionR + (wetR - this.transitionR) * tg;
     }
 
     this.lastL = wetL;
@@ -2482,10 +2652,30 @@ class UnstablePath {
     this.svfPadR = new SVF();
     this.svfPadFormantA = new SVF();
     this.svfPadFormantB = new SVF();
+    this.svfPadFormantA2 = new SVF();
+    this.svfPadFormantB2 = new SVF();
     this.dcL = new DCBlock();
     this.dcR = new DCBlock();
     this.fbPrevL = 0;
     this.fbPrevR = 0;
+    this.shaperPrev = [0, 0];
+    this.padCombLpL = 0;
+    this.padCombLpR = 0;
+    this.padCombDcL = new DCBlock();
+    this.padCombDcR = new DCBlock();
+    this.padOctLift = new Float64Array(4);
+
+    // Parameter smoothers to eliminate XY zipper noise & delay-line clicks
+    this.paramSlew = 1 - Math.exp(-1 / (sr * 0.018));
+    this.delaySlew = 1 - Math.exp(-1 / (sr * 0.030));
+    this.curPadX = 0.35;
+    this.curPadY = 0.45;
+    this.curDroneLevel = 0.42;
+    this.curFmIndex = 0.42;
+    this.curFbGain = 0.68;
+    this.curFbDampHz = 4200;
+    this.curFbDelayL = 65 * sr * 0.001;
+    this.curFbDelayR = 89 * sr * 0.001;
 
     // Haecceity Ambient/Pad engine state (4-voice chord + damped comb resonator + tape warp)
     this.padPhasesA = new Float64Array(4);
@@ -2593,13 +2783,13 @@ class UnstablePath {
     return (this.noiseRng / 2147483648.0) - 1.0;
   }
 
-  runShaper(x, mode, drive, padY) {
-    const d = 1.0 + drive * 10.0 + padY * 6.0;
+  shapeSample(x, mode, d, drive, padY) {
     if (mode === 0) return fastTanh((x + 0.18) * d) - fastTanh(0.18 * d);
     if (mode === 1) return Math.sin(clamp(x * d * 0.9, -12, 12));
     if (mode === 2) {
       const v = x * d;
-      return clamp(v > 0 ? v : v * 0.6, -0.95, 0.95);
+      const asym = v > 0 ? v : v * 0.6;
+      return softClipCeiling(asym, 0.80, 0.96);
     }
     if (mode === 3) {
       const q = Math.round(clamp(x, -1, 1) * 127);
@@ -2608,6 +2798,21 @@ class UnstablePath {
     }
     const v = x * d * 0.7;
     return fastTanh(v - 0.28 * v * v * v);
+  }
+
+  runShaper(x, mode, drive, padY, chan = 0) {
+    const d = 1.0 + drive * 10.0 + padY * 6.0;
+    const prev = this.shaperPrev[chan];
+    this.shaperPrev[chan] = x;
+    if (mode === 3) {
+      return this.shapeSample(x, mode, d, drive, padY);
+    }
+    // 2x oversampled waveshaping eliminates harsh Nyquist foldover aliasing
+    const mid = 0.5 * (prev + x);
+    return 0.5 * (
+      this.shapeSample(mid, mode, d, drive, padY) +
+      this.shapeSample(x, mode, d, drive, padY)
+    );
   }
 
   runMangler(inL, inR, srDiv, bits, sliceMs, revProb, padX, stepIdx) {
@@ -2644,13 +2849,13 @@ class UnstablePath {
 
   processHaecceityPad(stepIdx, p, pitchTranspose = 0) {
     const pr = this.chaos.ambientPreset || {};
-    const padX = clamp(p.padX ?? 0.5, 0, 1);
-    const padY = clamp(p.padY ?? 0.5, 0, 1);
+    const padX = clamp(this.curPadX, 0, 1);
+    const padY = clamp(this.curPadY, 0, 1);
     const chord = pr.chord || [0, 7, 10, 15];
     const prog = pr.prog || [0, 1, 0, -2];
     const progStep = Math.floor(Math.max(0, stepIdx) / 16) % prog.length;
     this.padTargetOffset = prog[progStep] || 0;
-    this.padRootOffset += (this.padTargetOffset - this.padRootOffset) * 0.00024;
+    this.padRootOffset += (this.padTargetOffset - this.padRootOffset) * (1 - Math.exp(-1 / (this.sr * 0.085)));
 
     const lfoRate = (pr.lfoRate || 0.038) * (0.6 + padX * 1.6);
     this.padLfoPhase = (this.padLfoPhase + lfoRate / this.sr) % 1;
@@ -2676,26 +2881,28 @@ class UnstablePath {
     let sumR = 0;
     const voiceCount = Math.min(4, chord.length);
     for (let v = 0; v < voiceCount; v++) {
-      // Top voices open up into octave shimmer / fifth drift as X sweeps right
-      const octaveLift = (v >= 2 && padX > 0.55) ? Math.round((padX - 0.55) * 2.2) * 12 : 0;
-      const semi = rootMidi + chord[v] + octaveLift;
+      // Smoothly glide upper voices into octave shimmer as X sweeps right (zero abrupt pitch jump)
+      const targetOctLift = (v >= 2 && padX > 0.55) ? Math.round((padX - 0.55) * 2.2) * 12 : 0;
+      this.padOctLift[v] += (targetOctLift - this.padOctLift[v]) * this.paramSlew;
+      const semi = rootMidi + chord[v] + this.padOctLift[v];
       const hz = clamp(440 * Math.pow(2, (semi - 69) / 12) * (1 + warp), 24, 2200);
       const det = Math.pow(2, (((v & 1 ? 1 : -1) * detuneCents * (0.6 + 0.4 * v)) / 1200));
-      const hzA = hz;
-      const hzB = hz * det;
+      const dtA = hz / this.sr;
+      const dtB = (hz * det) / this.sr;
 
-      const phA = (this.padPhasesA[v] = (this.padPhasesA[v] + hzA / this.sr) % 1);
-      const phB = (this.padPhasesB[v] = (this.padPhasesB[v] + hzB / this.sr) % 1);
+      const phA = (this.padPhasesA[v] = (this.padPhasesA[v] + dtA) % 1);
+      const phB = (this.padPhasesB[v] = (this.padPhasesB[v] + dtB) % 1);
       const phSub = (this.padSubPhases[v] = (this.padSubPhases[v] + (hz * 0.5) / this.sr) % 1);
 
-      const sawA = 2 * phA - 1;
-      const sawB = 2 * phB - 1;
+      // PolyBLEP anti-aliased sawtooth & pulse waves for warm, lush high-register shimmer
+      const sawA = blepSaw(phA, dtA);
+      const sawB = blepSaw(phB, dtB);
       const sinA = Math.sin(TAU * phA + bowlMod * (v > 0 ? 1.0 : 0.25));
       const sinB = Math.sin(TAU * phB - bowlMod * (v > 0 ? 1.0 : 0.25));
       const oscA = sinA * (1 - shape) + sawA * shape;
       const oscB = sinB * (1 - shape) + sawB * shape;
-      const sqA = phA < pw ? 0.7 : -0.7;
-      const sqB = phB < (1 - pw) ? 0.7 : -0.7;
+      const sqA = blepPulse(phA, pw, dtA) * 0.7;
+      const sqB = blepPulse(phB, 1 - pw, dtB) * 0.7;
       const sub = Math.sin(TAU * phSub + subGrind * Math.sin(TAU * phA)) * subMix;
 
       const voiceWeight = v === 0 ? 1.05 : v === 1 ? 0.85 : (0.45 + padX * 0.55);
@@ -2719,45 +2926,57 @@ class UnstablePath {
       srcR += nB * air * radioRing;
     }
 
-    // Damped comb resonator swept dynamically by X (metallic cavity / reverse-room size)
+    // Genuine damped comb resonator with 1-pole LP damping, DC block, and cubic interpolation
     const dynDelayMs = clamp((pr.padDelayMs || 28) * (0.55 + padX * 1.65) + lfo * (2.2 + padX * 5.5), 4, 150);
-    const delaySamples = clamp(dynDelayMs * this.sr * 0.001, 4, 8190);
+    const delaySamples = clamp(dynDelayMs * this.sr * 0.001, 4, 8188);
     let readIdx = this.padCombCur - delaySamples;
     if (readIdx < 0) readIdx += 8192;
-    const i0 = Math.floor(readIdx) % 8192;
-    const i1 = (i0 + 1) % 8192;
+    const i0 = Math.floor(readIdx) & 8191;
+    const im1 = (i0 - 1) & 8191;
+    const i1 = (i0 + 1) & 8191;
+    const i2 = (i0 + 2) & 8191;
     const frac = readIdx - Math.floor(readIdx);
 
-    const delL = this.padCombL[i0] * (1 - frac) + this.padCombL[i1] * frac;
-    const delR = this.padCombR[i0] * (1 - frac) + this.padCombR[i1] * frac;
+    const aL = this.padCombL[im1], bL = this.padCombL[i0], cL = this.padCombL[i1], dL = this.padCombL[i2];
+    const aR = this.padCombR[im1], bR = this.padCombR[i0], cR = this.padCombR[i1], dR = this.padCombR[i2];
+    const delRawL = bL + 0.5 * frac * (cL - aL + frac * (2 * aL - 5 * bL + 4 * cL - dL + frac * (3 * (bL - cL) + dL - aL)));
+    const delRawR = bR + 0.5 * frac * (cR - aR + frac * (2 * aR - 5 * bR + 4 * cR - dR + frac * (3 * (bR - cR) + dR - aR)));
+    const dampCoeff = 1 - Math.exp(-TAU * (1800 + padY * 3200) / this.sr);
+    this.padCombLpL += (delRawL - this.padCombLpL) * dampCoeff;
+    this.padCombLpR += (delRawR - this.padCombLpR) * dampCoeff;
+
     const inDelL = this.padCombInL[i0] * (1 - frac) + this.padCombInL[i1] * frac;
     const inDelR = this.padCombInR[i0] * (1 - frac) + this.padCombInR[i1] * frac;
     const pFb = clamp((pr.padFeedback ?? 0.5) * (0.72 + padX * 0.42), 0, 0.78);
-    const combL = 0.35 * srcL + 0.15 * inDelL + pFb * delL;
-    const combR = 0.35 * srcR + 0.15 * inDelR + pFb * delR;
+    const combL = this.padCombDcL.process(0.35 * srcL + 0.15 * inDelL + pFb * this.padCombLpL);
+    const combR = this.padCombDcR.process(0.35 * srcR + 0.15 * inDelR + pFb * this.padCombLpR);
 
     this.padCombInL[this.padCombCur] = srcL;
     this.padCombInR[this.padCombCur] = srcR;
     this.padCombL[this.padCombCur] = clamp(combL, -4, 4);
     this.padCombR[this.padCombCur] = clamp(combR, -4, 4);
-    this.padCombCur = (this.padCombCur + 1) % 8192;
+    this.padCombCur = (this.padCombCur + 1) & 8191;
 
     const pWet = clamp((pr.padWet ?? 0.36) * (0.55 + padX * 0.95), 0, 0.72);
     srcL += combL * pWet;
     srcR += combR * pWet;
 
-    // Formant choir veil: morphs between vowel and vowelAlt as X sweeps
+    // Balanced stereo formant choir veil: both F1 and F2 on both channels with subtle stereo spread
     const vA = typeof pr.vowel === 'number' && pr.vowel >= 0 ? pr.vowel : 4;
     const vB = typeof pr.vowelAlt === 'number' && pr.vowelAlt >= 0 ? pr.vowelAlt : 7;
     const fTabA = VOWEL_FORMANTS[clamp(vA | 0, 0, VOWEL_FORMANTS.length - 1)];
     const fTabB = VOWEL_FORMANTS[clamp(vB | 0, 0, VOWEL_FORMANTS.length - 1)];
     const f1Hz = fTabA[0] + (fTabB[0] - fTabA[0]) * padX;
     const f2Hz = fTabA[1] + (fTabB[1] - fTabA[1]) * padX;
-    const f1 = this.svfPadFormantA.process(srcL, f1Hz, 2.8 + padY * 1.4, this.sr).band;
-    const f2 = this.svfPadFormantB.process(srcR, f2Hz, 3.0 + padX * 1.6, this.sr).band;
+    const q1 = 2.8 + padY * 1.4;
+    const q2 = 3.0 + padX * 1.6;
+    const f1L = this.svfPadFormantA.process(srcL, f1Hz * 0.985, q1, this.sr).band;
+    const f2L = this.svfPadFormantA2.process(srcL, f2Hz * 1.015, q2, this.sr).band;
+    const f1R = this.svfPadFormantB.process(srcR, f1Hz * 1.015, q1, this.sr).band;
+    const f2R = this.svfPadFormantB2.process(srcR, f2Hz * 0.985, q2, this.sr).band;
     const choirMix = clamp(0.18 + padX * 0.42, 0, 0.62);
-    srcL = srcL * (1 - choirMix * 0.45) + f1 * choirMix;
-    srcR = srcR * (1 - choirMix * 0.45) + f2 * choirMix;
+    srcL = srcL * (1 - choirMix * 0.45) + (f1L * 0.62 + f2L * 0.48) * choirMix;
+    srcR = srcR * (1 - choirMix * 0.45) + (f1R * 0.62 + f2R * 0.48) * choirMix;
 
     const baseCutoff = pr.cutoff || 1100;
     const cut = clamp(baseCutoff * Math.pow(2, lfo * 0.55 + (padY - 0.4) * 2.4 + (padX - 0.5) * 0.65), 110, 5600);
@@ -2842,14 +3061,15 @@ class UnstablePath {
         const oct = lfsrVal > 0.78 ? 2 : lfsrVal > 0.42 ? 1.5 : 1;
         this.microHz = clamp(baseHz * oct, 36, 520);
       }
-      this.acidPhase = (this.acidPhase + this.microHz / this.sr) % 1;
-      const saw = 2 * this.acidPhase - 1;
-      const sq = this.acidPhase < (0.25 + p.padX * 0.45) ? 0.9 : -0.9;
+      const acidDt = this.microHz / this.sr;
+      this.acidPhase = (this.acidPhase + acidDt) % 1;
+      const saw = blepSaw(this.acidPhase, acidDt);
+      const sq = blepPulse(this.acidPhase, 0.25 + this.curPadX * 0.45, acidDt) * 0.9;
       const raw303 = saw * 0.65 + sq * 0.45 + Math.sin(TAU * this.subPhase) * 0.55;
-      const acidCut = clamp(240 + p.padX * 2600 + p.padY * 1800, 140, 4800);
-      const acidFilt = this.acidSvf.process(raw303, acidCut, 2.2 + p.padY * 3.4, this.sr);
-      const scream = fastTanh((acidFilt.low * 1.6 + acidFilt.band * (0.9 + p.padY)) * (1.8 + p.shaperDrive * 3.2));
-      return [scream * p.droneLevel * 0.9, (scream * 0.86 + Math.sin(TAU * this.carPhase + modOut * fmAmt) * 0.25) * p.droneLevel];
+      const acidCut = clamp(240 + this.curPadX * 2600 + this.curPadY * 1800, 140, 4800);
+      const acidFilt = this.acidSvf.process(raw303, acidCut, 2.2 + this.curPadY * 3.4, this.sr);
+      const scream = fastTanh((acidFilt.low * 1.6 + acidFilt.band * (0.9 + this.curPadY)) * (1.8 + p.shaperDrive * 3.2));
+      return [scream * this.curDroneLevel * 0.9, (scream * 0.86 + Math.sin(TAU * this.carPhase + modOut * fmAmt) * 0.25) * this.curDroneLevel];
     }
     if (texMode === 5) {
       // MICROSOUND / LOWERCASE: zero-crossing sine impulse blips, contact-mic dust & glass shimmer
@@ -2872,14 +3092,16 @@ class UnstablePath {
     if (texMode === 6) {
       // FLASHCORE / DECONSTRUCTION: comb-filtered reese/chug + Rhodes/Wurli pad ghosts + FM quark bursts
       const [padL, padR] = this.processHaecceityPad(stepIdx, p, 0);
-      this.car2Phase = (this.car2Phase + (baseHz * 1.008) / this.sr) % 1;
-      const reese = (2 * this.carPhase - 1) * 0.45 + (2 * this.car2Phase - 1) * 0.45 + Math.sin(TAU * this.subPhase) * 0.55;
-      const reeseCut = clamp(180 + p.padX * 1600 + p.padY * 1400, 120, 3800);
-      const fReese = this.acidSvf.process(reese, reeseCut, 1.8 + p.padY * 2.2, this.sr).low;
-      const quark = Math.sin(TAU * this.carPhase + modOut * (fmAmt * 1.15)) * (0.25 + p.padX * 0.35);
+      const dt1 = baseHz / this.sr;
+      const dt2 = (baseHz * 1.008) / this.sr;
+      this.car2Phase = (this.car2Phase + dt2) % 1;
+      const reese = blepSaw(this.carPhase, dt1) * 0.45 + blepSaw(this.car2Phase, dt2) * 0.45 + Math.sin(TAU * this.subPhase) * 0.55;
+      const reeseCut = clamp(180 + this.curPadX * 1600 + this.curPadY * 1400, 120, 3800);
+      const fReese = this.acidSvf.process(reese, reeseCut, 1.8 + this.curPadY * 2.2, this.sr).low;
+      const quark = Math.sin(TAU * this.carPhase + modOut * (fmAmt * 1.15)) * (0.25 + this.curPadX * 0.35);
       return [
-        (fReese * 0.72 + quark + padL * 0.48) * p.droneLevel,
-        (fReese * 0.68 - quark * 0.8 + padR * 0.48) * p.droneLevel,
+        (fReese * 0.72 + quark + padL * 0.48) * this.curDroneLevel,
+        (fReese * 0.68 - quark * 0.8 + padR * 0.48) * this.curDroneLevel,
       ];
     }
     // 0: ALGORITHMIC DRONE + HARMONICS + SUBTLE HAECCEITY PAD BED
@@ -2906,6 +3128,14 @@ class UnstablePath {
       lfsrVal = this.stepLfsr();
     }
 
+    // Smooth continuous parameters & feedback delay times to eliminate XY zipper noise
+    this.curPadX += (clamp(p.padX ?? 0.5, 0, 1) - this.curPadX) * this.paramSlew;
+    this.curPadY += (clamp(p.padY ?? 0.5, 0, 1) - this.curPadY) * this.paramSlew;
+    this.curDroneLevel += ((p.droneLevel ?? 0.42) - this.curDroneLevel) * this.paramSlew;
+    this.curFmIndex += ((p.fmIndex ?? 0.42) - this.curFmIndex) * this.paramSlew;
+    this.curFbGain += ((p.fbGain ?? 0.68) - this.curFbGain) * this.paramSlew;
+    this.curFbDampHz += ((p.fbDampHz ?? 4200) - this.curFbDampHz) * this.paramSlew;
+
     const fbCrossMod = c.routingIndex === 2 ? this.fbPrevL * 0.9 : 0;
     const lfsrPitchDrift = 1.0 + ((this.lfsr & 0x0f) / 15.0 - 0.5) * 0.025;
     const baseHz = clamp(Number.isFinite(c.droneBaseHz) ? c.droneBaseHz : 65.41, 24, 440) * lfsrPitchDrift;
@@ -2919,16 +3149,31 @@ class UnstablePath {
 
     this.modPhase = (this.modPhase + modHz / this.sr) % 1;
     const modOut = Math.sin(TAU * this.modPhase);
-    const fmAmt = (0.3 + p.fmIndex * 3.8 + p.padY * 1.8) * (1 + fbCrossMod);
+    const fmAmt = (0.3 + this.curFmIndex * 3.8 + this.curPadY * 1.8) * (1 + fbCrossMod);
 
     this.carPhase = (this.carPhase + baseHz / this.sr) % 1;
     this.subPhase = (this.subPhase + (baseHz * subIntSafe) / this.sr) % 1;
 
+    // Fractional interpolated & slewed stereo feedback delay read (zero delay-zipper clicks)
     const fbLen = this.fbBufL.length;
-    const dL = clamp(Math.round((c.fbDelayLMs / 1000) * this.sr), 16, fbLen - 2);
-    const dR = clamp(Math.round((c.fbDelayRMs / 1000) * this.sr), 16, fbLen - 2);
-    const fbReadL = this.fbBufL[(this.fbCursor - dL + fbLen) % fbLen];
-    const fbReadR = this.fbBufR[(this.fbCursor - dR + fbLen) % fbLen];
+    const targetDL = clamp((c.fbDelayLMs / 1000) * this.sr, 16, fbLen - 4);
+    const targetDR = clamp((c.fbDelayRMs / 1000) * this.sr, 16, fbLen - 4);
+    this.curFbDelayL += (targetDL - this.curFbDelayL) * this.delaySlew;
+    this.curFbDelayR += (targetDR - this.curFbDelayR) * this.delaySlew;
+
+    let posL = this.fbCursor - this.curFbDelayL;
+    if (posL < 0) posL += fbLen;
+    const iL0 = Math.floor(posL) % fbLen;
+    const iL1 = (iL0 + 1) % fbLen;
+    const fFracL = posL - Math.floor(posL);
+    const fbReadL = this.fbBufL[iL0] + (this.fbBufL[iL1] - this.fbBufL[iL0]) * fFracL;
+
+    let posR = this.fbCursor - this.curFbDelayR;
+    if (posR < 0) posR += fbLen;
+    const iR0 = Math.floor(posR) % fbLen;
+    const iR1 = (iR0 + 1) % fbLen;
+    const fFracR = posR - Math.floor(posR);
+    const fbReadR = this.fbBufR[iR0] + (this.fbBufR[iR1] - this.fbBufR[iR0]) * fFracR;
 
     let [genL, genR] = this.renderTexture(texMode, stepIdx, isNewStep, lfsrVal, p, c, baseHz, modOut, fmAmt, fbReadL, fbReadR);
     if (crossMix > 0.03 && donorTexMode !== texMode) {
@@ -2944,37 +3189,37 @@ class UnstablePath {
     let preFbL = genL;
     let preFbR = genR;
 
-    if (texMode === 2 && crossMix < 0.35 && p.mangleMix < 0.16 && p.padY < 0.48) {
+    if (texMode === 2 && crossMix < 0.35 && p.mangleMix < 0.16 && this.curPadY < 0.48) {
       // Dark ambient lower quadrant: smooth warm saturation + deep reverb wash
       const ambDrive = 1.2 + p.shaperDrive * 1.8;
       preFbL = fastTanh(preFbL * ambDrive);
       preFbR = fastTanh(preFbR * ambDrive);
     } else if (c.routingIndex === 0 || c.routingIndex === 2) {
-      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, p.padX, stepIdx);
-      preFbL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, p.padY);
-      preFbR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, p.padY);
+      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, this.curPadX, stepIdx);
+      preFbL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, this.curPadY, 0);
+      preFbR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, this.curPadY, 1);
     } else if (c.routingIndex === 1 || c.routingIndex === 4) {
       const inL = c.routingIndex === 4 ? preFbL + fbReadR * 0.35 : preFbL;
       const inR = c.routingIndex === 4 ? preFbR + fbReadL * 0.35 : preFbR;
-      preFbL = this.runShaper(inL, c.shaperModeIndex, p.shaperDrive, p.padY);
-      preFbR = this.runShaper(inR, c.shaperModeIndex, p.shaperDrive, p.padY);
-      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, p.padX, stepIdx);
+      preFbL = this.runShaper(inL, c.shaperModeIndex, p.shaperDrive, this.curPadY, 0);
+      preFbR = this.runShaper(inR, c.shaperModeIndex, p.shaperDrive, this.curPadY, 1);
+      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, this.curPadX, stepIdx);
     } else if (c.routingIndex === 3) {
-      const [mL, mR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, p.padX, stepIdx);
-      const sL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, p.padY);
-      const sR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, p.padY);
+      const [mL, mR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, this.curPadX, stepIdx);
+      const sL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, this.curPadY, 0);
+      const sR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, this.curPadY, 1);
       preFbL = 0.5 * (mL + sL);
       preFbR = 0.5 * (mR + sR);
     } else if (c.routingIndex === 5) {
       preFbL = genL * (0.4 + fbReadL * 1.4);
       preFbR = genR * (0.4 + fbReadR * 1.4);
-      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, p.padX, stepIdx);
-      preFbL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, p.padY);
-      preFbR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, p.padY);
+      [preFbL, preFbR] = this.runMangler(preFbL, preFbR, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, this.curPadX, stepIdx);
+      preFbL = this.runShaper(preFbL, c.shaperModeIndex, p.shaperDrive, this.curPadY, 0);
+      preFbR = this.runShaper(preFbR, c.shaperModeIndex, p.shaperDrive, this.curPadY, 1);
     } else {
-      const [mL, mR] = this.runMangler(preFbL + fbReadL * 0.25, preFbR + fbReadR * 0.25, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, p.padX, stepIdx);
-      preFbL = this.runShaper(mL, c.shaperModeIndex, p.shaperDrive, p.padY);
-      preFbR = this.runShaper(mR, c.shaperModeIndex, p.shaperDrive, p.padY);
+      const [mL, mR] = this.runMangler(preFbL + fbReadL * 0.25, preFbR + fbReadR * 0.25, c.srDivider, c.bitDepth, c.mangleSliceMs, c.mangleRevProb, this.curPadX, stepIdx);
+      preFbL = this.runShaper(mL, c.shaperModeIndex, p.shaperDrive, this.curPadY, 0);
+      preFbR = this.runShaper(mR, c.shaperModeIndex, p.shaperDrive, this.curPadY, 1);
     }
 
     if (p.scMode === 1) {
@@ -2982,18 +3227,22 @@ class UnstablePath {
       preFbR *= scGain;
     }
 
-    const fbAmt = clamp(p.fbGain + p.padY * 0.14 + (p.scMode === 3 ? kickEnv * 0.15 : 0), 0, texMode >= 1 ? 0.78 : 0.84);
+    const fbAmt = clamp(this.curFbGain + this.curPadY * 0.14 + (p.scMode === 3 ? kickEnv * 0.15 : 0), 0, texMode >= 1 ? 0.78 : 0.84);
     let tapReadL = fbReadL;
     let tapReadR = fbReadR;
     if (texMode === 2) {
-      // Extra cavernous stereo taps for dark ambient wash
-      const dL2 = clamp(Math.round(dL * 0.618), 16, fbLen - 2);
-      const dR2 = clamp(Math.round(dR * 0.732), 16, fbLen - 2);
-      tapReadL = fbReadL * 0.65 + this.fbBufR[(this.fbCursor - dL2 + fbLen) % fbLen] * 0.35;
-      tapReadR = fbReadR * 0.65 + this.fbBufL[(this.fbCursor - dR2 + fbLen) % fbLen] * 0.35;
+      // Extra cavernous stereo taps for dark ambient wash (fractional interpolated)
+      let pL2 = this.fbCursor - clamp(this.curFbDelayL * 0.618, 16, fbLen - 4);
+      if (pL2 < 0) pL2 += fbLen;
+      const jL0 = Math.floor(pL2) % fbLen, jL1 = (jL0 + 1) % fbLen, jfL = pL2 - Math.floor(pL2);
+      let pR2 = this.fbCursor - clamp(this.curFbDelayR * 0.732, 16, fbLen - 4);
+      if (pR2 < 0) pR2 += fbLen;
+      const jR0 = Math.floor(pR2) % fbLen, jR1 = (jR0 + 1) % fbLen, jfR = pR2 - Math.floor(pR2);
+      tapReadL = fbReadL * 0.65 + (this.fbBufR[jL0] + (this.fbBufR[jL1] - this.fbBufR[jL0]) * jfL) * 0.35;
+      tapReadR = fbReadR * 0.65 + (this.fbBufL[jR0] + (this.fbBufL[jR1] - this.fbBufL[jR0]) * jfR) * 0.35;
     }
-    const fL = this.fbLpL.process(tapReadL, p.fbDampHz, 0.75, this.sr).low;
-    const fR = this.fbLpR.process(tapReadR, p.fbDampHz, 0.75, this.sr).low;
+    const fL = this.fbLpL.process(tapReadL, this.curFbDampHz, 0.75, this.sr).low;
+    const fR = this.fbLpR.process(tapReadR, this.curFbDampHz, 0.75, this.sr).low;
 
     const pol = c.fbPolarity;
     const nextFbL = fastTanh(this.dcL.process(preFbL * 0.55 + (fL * 0.65 + fR * 0.35 * pol) * fbAmt));
@@ -3055,6 +3304,13 @@ class MumbleVoice {
     this.revWriteBank = 0;
     this.revReady = false;
     this.dc = new DCBlock();
+    this.fragEnv = 1.0;
+    this.fragSlew = 1 - Math.exp(-1 / (sr * 0.0015));
+    this.pitchSlew = 1 - Math.exp(-1 / (sr * 0.0052));
+    this.ampSlew = 1 - Math.exp(-1 / (sr * 0.0014));
+    this.formantSlew = 1 - Math.exp(-1 / (sr * 0.001));
+    this.glottisSlew = 1 - Math.exp(-TAU * 4200 / sr);
+    this.hissSlew = 1 - Math.exp(-TAU * 1800 / sr);
 
     this.baseHz = 135;
     this.params = {
@@ -3146,8 +3402,8 @@ class MumbleVoice {
       this.phonemeAgeMs += 1000 / this.sr;
     }
 
-    this.voicePitch += (pitchTarget - this.voicePitch) * 0.004;
-    this.voiceAmp += (ampTarget - this.voiceAmp) * 0.015;
+    this.voicePitch += (pitchTarget - this.voicePitch) * this.pitchSlew;
+    this.voiceAmp += (ampTarget - this.voiceAmp) * this.ampSlew;
     this.envelopeOut = this.voiceAmp;
 
     if (this.voiceAmp < 1e-4) return 0;
@@ -3158,7 +3414,7 @@ class MumbleVoice {
     const lf = p < 0.65
       ? Math.sin(Math.PI * p / 0.65) * (0.75 + 0.5 * (p / 0.65))
       : -1.1 * Math.exp(-2.5 * (p - 0.65) / 0.08);
-    this.glottis += (lf - this.glottis) * 0.42;
+    this.glottis += (lf - this.glottis) * this.glottisSlew;
 
     const n = this.nextNoise();
     let ex = this.glottis * voicing + n * (0.08 + this.params.roughness * 0.14);
@@ -3168,8 +3424,11 @@ class MumbleVoice {
     }
     if (this.params.fragment > 0.05) {
       const st = Math.floor(this.age * (0.0005 + this.params.fragment * 0.003));
-      const gate = Math.sin(st * 12.9898) > (this.params.fragment * 0.45) ? 1 : 0.06;
-      ex *= gate;
+      const gateTarget = Math.sin(st * 12.9898) > (this.params.fragment * 0.45) ? 1 : 0.06;
+      this.fragEnv += (gateTarget - this.fragEnv) * this.fragSlew;
+      ex *= this.fragEnv;
+    } else {
+      this.fragEnv += (1.0 - this.fragEnv) * this.fragSlew;
     }
     if (this.params.reverseMix > 0.02) {
       const sz = 1440;
@@ -3189,14 +3448,95 @@ class MumbleVoice {
     const qs = [7.5, 7.0, 6.0, 5.0];
     let out = 0;
     for (let i = 0; i < 4; i++) {
-      this.formantHz[i] += (targets[i] * scale - this.formantHz[i]) * 0.02;
+      this.formantHz[i] += (targets[i] * scale - this.formantHz[i]) * this.formantSlew;
       out += this.formants[i].process(ex, this.formantHz[i], qs[i], this.sr).band * gains[i];
     }
 
-    this.hiss += (n - this.hiss) * 0.2;
+    this.hiss += (n - this.hiss) * this.hissSlew;
     out += (n - this.hiss) * fricative * 0.38 + burst * n * 0.45;
     this.age++;
     return clamp(this.dc.process(out * this.voiceAmp * 0.72), -1.1, 1.1);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MASTER BUS (Infrasonic Cleanup + Sub-Bass Mono Tightening + Stereo-Linked Lookahead Limiter)
+// ---------------------------------------------------------------------------
+class MasterBus {
+  constructor(sr) {
+    this.sr = sr;
+    this.hpCoeff = 1 - Math.exp(-TAU * 22 / sr);
+    this.sideHpCoeff = 1 - Math.exp(-TAU * 80 / sr);
+    this.hpL = 0;
+    this.hpR = 0;
+    this.sideLp = 0;
+
+    // 64-sample (~1.33ms @ 48kHz) stereo-linked exact sliding-window lookahead limiter
+    this.la = 64;
+    this.laMask = 63;
+    this.bufL = new Float32Array(this.la);
+    this.bufR = new Float32Array(this.la);
+    this.writeIdx = 0;
+
+    this.dqMask = 127;
+    this.dqPos = new Float64Array(128);
+    this.dqVal = new Float32Array(128);
+    this.dqHead = 0;
+    this.dqTail = 0;
+    this.samplePos = 0;
+
+    this.ceiling = 0.94;
+    this.curGain = 1.0;
+    this.atkCoeff = 1 - Math.exp(-4.0 / this.la);
+    this.relCoeff = 1 - Math.exp(-1 / (sr * 0.065));
+    this.out = [0, 0];
+  }
+
+  process(inL, inR) {
+    const xL = Number.isFinite(inL) ? inL : 0;
+    const xR = Number.isFinite(inR) ? inR : 0;
+
+    // 1. Clean 22 Hz infrasonic / DC removal (frees massive headroom & stops sub-mud IMD)
+    this.hpL += (xL - this.hpL) * this.hpCoeff;
+    this.hpR += (xR - this.hpR) * this.hpCoeff;
+    let l = xL - this.hpL;
+    let r = xR - this.hpR;
+
+    // 2. Gentle mono-maker below 80 Hz on Side channel (rock-solid centered sub, full stereo above 80 Hz)
+    const mid = 0.5 * (l + r);
+    const side = 0.5 * (l - r);
+    this.sideLp += (side - this.sideLp) * this.sideHpCoeff;
+    const cleanSide = side - this.sideLp;
+    l = mid + cleanSide;
+    r = mid - cleanSide;
+
+    // 3. Push into 64-sample lookahead delay and update exact sliding-window stereo peak
+    const delL = this.bufL[this.writeIdx];
+    const delR = this.bufR[this.writeIdx];
+    this.bufL[this.writeIdx] = l;
+    this.bufR[this.writeIdx] = r;
+    this.writeIdx = (this.writeIdx + 1) & this.laMask;
+
+    const peak = Math.max(Math.abs(l), Math.abs(r));
+    const t = this.samplePos++;
+    while (this.dqHead !== this.dqTail && (t - this.dqPos[this.dqHead]) >= this.la) {
+      this.dqHead = (this.dqHead + 1) & this.dqMask;
+    }
+    while (this.dqHead !== this.dqTail && this.dqVal[(this.dqTail - 1) & this.dqMask] <= peak) {
+      this.dqTail = (this.dqTail - 1) & this.dqMask;
+    }
+    this.dqPos[this.dqTail] = t;
+    this.dqVal[this.dqTail] = peak;
+    this.dqTail = (this.dqTail + 1) & this.dqMask;
+
+    const winPeak = this.dqVal[this.dqHead];
+    const reqGain = winPeak > this.ceiling ? (this.ceiling / winPeak) : 1.0;
+    const coeff = reqGain < this.curGain ? this.atkCoeff : this.relCoeff;
+    this.curGain += (reqGain - this.curGain) * coeff;
+
+    this.out[0] = softClipCeiling(delL * this.curGain, 0.93, 0.992);
+    this.out[1] = softClipCeiling(delR * this.curGain, 0.93, 0.992);
+    return this.out;
   }
 }
 
@@ -3221,6 +3561,7 @@ class HaecceityProcessor extends AudioWorkletProcessor {
     this.glitch = new GlitchUnit(this.sr);
     this.chopScrew = new ChopScrewUnit(this.sr);
     this.psycho = new PsychoUnit(this.sr);
+    this.masterBus = new MasterBus(this.sr);
 
     this.voices = Array.from({ length: 16 }, () => new DrumVoice(this.sr));
     this.voiceCursor = 0;
@@ -3246,6 +3587,13 @@ class HaecceityProcessor extends AudioWorkletProcessor {
     this.unstableGain = 0.56;
     this.mumbleGain = 0.82;
     this.masterGain = 0.88;
+    this.curKickGain = this.kickGain;
+    this.curDrumGain = this.drumGain;
+    this.curIdmGain = this.idmGain;
+    this.curUnstableGain = this.unstableGain;
+    this.curMumbleGain = this.mumbleGain;
+    this.curMasterGain = this.masterGain;
+    this.gainSlew = 1 - Math.exp(-1 / (this.sr * 0.012));
 
     this.kickEnv = 0;
     this.scReleaseMs = 95;
@@ -3317,12 +3665,12 @@ class HaecceityProcessor extends AudioWorkletProcessor {
         }
         break;
       case 'mixParam':
-        if (msg.key === 'kickGain') this.kickGain = msg.value;
-        else if (msg.key === 'drumGain') this.drumGain = msg.value;
-        else if (msg.key === 'idmGain') this.idmGain = msg.value;
-        else if (msg.key === 'unstableGain') this.unstableGain = msg.value;
-        else if (msg.key === 'mumbleGain') this.mumbleGain = msg.value;
-        else if (msg.key === 'masterGain') this.masterGain = msg.value;
+        if (msg.key === 'kickGain') { this.kickGain = msg.value; if (!this.playing) this.curKickGain = msg.value; }
+        else if (msg.key === 'drumGain') { this.drumGain = msg.value; if (!this.playing) this.curDrumGain = msg.value; }
+        else if (msg.key === 'idmGain') { this.idmGain = msg.value; if (!this.playing) this.curIdmGain = msg.value; }
+        else if (msg.key === 'unstableGain') { this.unstableGain = msg.value; if (!this.playing) this.curUnstableGain = msg.value; }
+        else if (msg.key === 'mumbleGain') { this.mumbleGain = msg.value; if (!this.playing) this.curMumbleGain = msg.value; }
+        else if (msg.key === 'masterGain') { this.masterGain = msg.value; if (!this.playing) this.curMasterGain = msg.value; }
         else if (msg.key === 'scReleaseMs') this.scReleaseMs = clamp(msg.value, 25, 700);
         break;
       case 'unstableParam':
@@ -3338,7 +3686,7 @@ class HaecceityProcessor extends AudioWorkletProcessor {
   spawnDrum(slot, vel) {
     if (slot === 3) {
       for (const v of this.voices) {
-        if (v.active && v.slot === 4) v.active = false;
+        if (v.active && v.slot === 4) v.choke();
       }
     }
     const v = this.voices[this.voiceCursor];
@@ -3382,7 +3730,14 @@ class HaecceityProcessor extends AudioWorkletProcessor {
         }
       }
 
-      const kSig = this.kick.process() * this.kickGain;
+      this.curKickGain += (this.kickGain - this.curKickGain) * this.gainSlew;
+      this.curDrumGain += (this.drumGain - this.curDrumGain) * this.gainSlew;
+      this.curIdmGain += (this.idmGain - this.curIdmGain) * this.gainSlew;
+      this.curUnstableGain += (this.unstableGain - this.curUnstableGain) * this.gainSlew;
+      this.curMumbleGain += (this.mumbleGain - this.curMumbleGain) * this.gainSlew;
+      this.curMasterGain += (this.masterGain - this.curMasterGain) * this.gainSlew;
+
+      const kSig = this.kick.process() * this.curKickGain;
       const kAbs = Math.abs(kSig);
       if (kAbs > this.kickEnv) this.kickEnv += (kAbs - this.kickEnv) * scAtkCoeff;
       else this.kickEnv *= scRelCoeff;
@@ -3391,26 +3746,26 @@ class HaecceityProcessor extends AudioWorkletProcessor {
       let rawL = 0;
       let rawR = 0;
       for (let v = 0; v < this.voices.length; v++) {
-        if (this.voices[v].active) {
+        if (this.voices[v].active || this.voices[v].fadeEnv > 1e-4) {
           const [vl, vr] = this.voices[v].process();
           rawL += vl;
           rawR += vr;
         }
       }
 
-      const mSig = this.mumble.process() * this.mumbleGain;
+      const mSig = this.mumble.process() * this.curMumbleGain;
       const feedIdmL = rawL + mSig * 0.25;
       const feedIdmR = rawR + mSig * 0.25;
       const [wetIdmL, wetIdmR] = this.idm.process(feedIdmL, feedIdmR, this.beat, this.bpm, this.seed % 1000, 1.0);
 
-      const dL = rawL * this.drumGain;
-      const dR = rawR * this.drumGain;
-      const iL = wetIdmL * this.idmGain;
-      const iR = wetIdmR * this.idmGain;
+      const dL = rawL * this.curDrumGain;
+      const dR = rawR * this.curDrumGain;
+      const iL = wetIdmL * this.curIdmGain;
+      const iR = wetIdmR * this.curIdmGain;
 
       const [uL, uR] = this.unstable.process(Math.max(0, stepIdx), scEnv);
-      const unL = uL * this.unstableGain;
-      const unR = uR * this.unstableGain;
+      const unL = uL * this.curUnstableGain;
+      const unR = uR * this.curUnstableGain;
 
       let mixL = kSig + dL * 0.65 + iL * 1.05 + unL + mSig * 0.9;
       let mixR = kSig + dR * 0.65 + iR * 1.05 + unR + mSig * 0.9;
@@ -3420,8 +3775,7 @@ class HaecceityProcessor extends AudioWorkletProcessor {
       [mixL, mixR] = this.chopScrew.process(mixL, mixR, this.beat, this.bpm);
       [mixL, mixR] = this.psycho.process(mixL, mixR);
 
-      const mL = fastTanh(mixL * this.masterGain);
-      const mR = fastTanh(mixR * this.masterGain);
+      const [mL, mR] = this.masterBus.process(mixL * this.curMasterGain, mixR * this.curMasterGain);
 
       outL[i] = mL;
       outR[i] = mR;

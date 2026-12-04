@@ -41,14 +41,25 @@ export function encodeWavStereo(leftChunks, rightChunks, sampleRate = 48000) {
   view.setUint32(40, dataBytes, true);
 
   let off = 44;
+  // Deterministic TPDF (±1 LSB) dither prevents 16-bit quantization distortion on quiet ambient tails
+  let rng = 0x51a7c3d9;
+  const nextTri = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const u1 = rng / 4294967296.0;
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const u2 = rng / 4294967296.0;
+    return (u1 - u2);
+  };
   for (let c = 0; c < leftChunks.length; c++) {
     const chL = leftChunks[c];
     const chR = rightChunks[c] || chL;
     for (let i = 0; i < chL.length; i++) {
       const l = clamp(chL[i], -1, 1);
       const r = clamp(chR[i], -1, 1);
-      view.setInt16(off, l < 0 ? Math.round(l * 32768) : Math.round(l * 32767), true);
-      view.setInt16(off + 2, r < 0 ? Math.round(r * 32768) : Math.round(r * 32767), true);
+      const qL = clamp(Math.round(l * 32767.0 + nextTri()), -32768, 32767);
+      const qR = clamp(Math.round(r * 32767.0 + nextTri()), -32768, 32767);
+      view.setInt16(off, qL, true);
+      view.setInt16(off + 2, qR, true);
       off += 4;
     }
   }
