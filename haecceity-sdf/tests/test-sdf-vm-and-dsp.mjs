@@ -9,13 +9,14 @@ import { textToPhonemes } from '../../haecceity/src/audio/mumble.js';
 import { transpileCanvasItem } from '../../haecceity/src/visual/gdshader-transpiler.js';
 import { HAECCEITY_BREAKS, applyHaecceityBreakToFrame, selectBreakForSector } from '../src/audio/haecceity-breaks.js';
 import { WavRecorder } from '../src/audio/wav-recorder.js';
-import { DawEngine } from '../src/daw/daw-engine.js';
+import { DawEngine, PATTERN_LANES, SOUND_SOURCES } from '../src/daw/daw-engine.js';
 import { MidiGamepadController } from '../src/daw/midi-gamepad.js';
 import { ENEMY_TYPE, WorldEntityManager, isConvergenceSector } from '../src/game/world-entities.js';
 import {
   CHAMBER_PRESETS,
   GENRE_BIN_PROJECTS,
   OP,
+  PATCH_TOOLS,
   SECTOR_SIZE,
   TAPE_BYTES,
   applyAudioErosion,
@@ -174,10 +175,10 @@ assert.ok(drumHitsBefore >= 8, `Expected >=8 active Haecceity drum hits across 8
 assert.ok(kickHitsBefore >= 1, `Expected active Haecceity kick hits, got ${kickHitsBefore}`);
 assert.equal(beatCheck.frame.mumble.active, false, 'MumbleSpeak must be disabled in haecceity-sdf');
 
-// Verify zero on-screen menus/text chrome in index.html, hud-overlay.js, and fps-weapons.js
+// Verify minimal HUD + bottom-left 2-word weapon hint & 3D sound source markers (zero text in fps-weapons.js)
 const hudSrc = fs.readFileSync(path.join(sdfRoot, 'src/visual/hud-overlay.js'), 'utf8');
 const wpnSrc = fs.readFileSync(path.join(sdfRoot, 'src/visual/fps-weapons.js'), 'utf8');
-assert.ok(!hudSrc.includes('fillText') && !wpnSrc.includes('fillText'), 'HUD and weapons must render zero text on screen');
+assert.ok(hudSrc.includes('soundMarkers') && !wpnSrc.includes('fillText'), 'HUD must render 3D soundMarkers while fps-weapons stays text-free');
 
 // Verify infinite generative soundscape sectors across arbitrary coordinates & all 6 archetypes
 for (let arch = 0; arch < 6; arch++) {
@@ -521,3 +522,53 @@ midi.handleMidiMessage([0x90, 38, 100]);
 assert.ok(midiFilterVal > 0.95, 'MIDI CC 74 must map to DJ Filter');
 assert.equal(midiSceneCalled, 2, 'MIDI Note 38 must trigger Scene Bank 3');
 console.log('   PASS: All v2 systems (Morph, Hex VM, Perf FX, Totems, Stems, URL Patch, Combos, Portals, MIDI) verified.');
+
+console.log('9. Testing Unlimited Weapon Range, 2-Word Weapon Hints, 6 Visible 3D Sound Sources & Deep Editable DAW...');
+// 9a. Every weapon has an exact 2-word explanation & bottom-left hint exists in index.html
+assert.equal(PATCH_TOOLS.length, 6);
+for (const tool of PATCH_TOOLS) {
+  const words = String(tool.twoWord || '').trim().split(/\s+/);
+  assert.equal(words.length, 2, `Weapon ${tool.id} must have an exact 2-word explanation, got "${tool.twoWord}"`);
+}
+assert.ok(htmlSrc.includes('id="weapon-hint"') && htmlSrc.includes('id="source-hover-hint"'), 'index.html must include bottom-left weapon-hint and hovered source-hover-hint');
+
+// 9b. Unlimited weapon range on SDF surface picking & enemy picking (> 55m away!)
+const farCam = { mode: 'fps', pos: [1.6, 0.4, 65.0], velY: 0, yaw: 0, pitch: 0.0 };
+const farSurface = pickSurfaceAtNdc(CHAMBER_PRESETS[0].tape, farCam, 0, 0, 16 / 9);
+assert.ok(farSurface.hit && farSurface.t > 55, `Weapon raycast must hit distant geometry >55m away, got hit=${farSurface.hit} t=${farSurface.t}`);
+const farWem = new WorldEntityManager();
+farWem.enterSector(0, 0, 0xdead, -1.5625);
+farWem.activeEntities[0].x = 1.6;
+farWem.activeEntities[0].y = 0.4;
+farWem.activeEntities[0].z = -25.0;
+const farEnt = farWem.pickEnemyAtNdc(farCam, 0, 0, 16 / 9);
+assert.ok(farEnt && farEnt.hit && farEnt.t > 80, `Enemy raycast must have no range cap (hit at >80m), got t=${farEnt?.t}`);
+
+// 9c. 6 Visible 3D Sound Source Beacons (pickable at unlimited range, shootable, scrollable, packable)
+const daw3 = new DawEngine();
+assert.equal(SOUND_SOURCES.length, 6, 'Must expose all 6 visible 3D sound sources');
+assert.equal(PATTERN_LANES.length, 9, 'Must expose all 9 velocity sequencer lanes');
+const kickPos = daw3.getSoundNodeWorldPos(0, [0, 0, 0], -1.5625);
+const aimKickCam = { mode: 'fps', pos: [kickPos[0], kickPos[1], kickPos[2] + 45.0], velY: 0, yaw: 0, pitch: 0 };
+const srcHit = daw3.pickSoundNodeAtNdc(aimKickCam, 0, 0, 16 / 9, [0, 0, 0], -1.5625);
+assert.ok(srcHit && srcHit.sourceId === 'kick' && srcHit.t > 40, '3D Sound Source Beacon must be pickable at unlimited range');
+daw3.editSoundNodeWithWeapon('kick', 'mutate', { frame: bFrame });
+assert.ok(daw3.soundOverrides.kickRecipe !== null, 'Shooting KICK beacon with 1:MUT must edit kick recipe override');
+daw3.scrubSoundNodeParam('unstable', 1, { shift: true, frame: bFrame });
+assert.ok(daw3.soundOverrides.droneMidi !== null, 'Scrolling SYNTH beacon with Shift must tune musical root note');
+daw3.packSoundNodes([0, 0, 0], -1.5625, { kick: 0.9, drum: 0.8, idm: 0.4, unstable: 0.6, fx: 0.3, chamber: 0.5 });
+assert.ok(daw3.soundNodesPosArr[3] > 0.3 && daw3.soundNodesStateArr[0] > 0.5, 'Sound node uniforms must pack positions & live peaks');
+
+// 9d. Deep DAW Editing: 9-lane velocity cycling, Euclidean generator, Track Lock, & Sound Overrides
+daw3.cycleStepVelocity('snare', 2);
+assert.ok(daw3.stepOverrides.snare[2] > 0.2 && daw3.stepOverrides.snare[2] < 0.5, 'First velocity cycle on empty drum cell should set Ghost');
+daw3.fillEuclideanLane('hat', 7, 16, 0.84);
+assert.equal(daw3.stepOverrides.hat.filter((v) => v > 0).length, 7, 'Euclidean generator must place exact hit count');
+daw3.setSoundOverride('cutoffHz', 3200);
+daw3.setSoundOverride('droneMidi', 36); // C2 = ~65.41Hz
+const sculptedFrame = daw3.applyDawToFrame(bFrame);
+assert.equal(sculptedFrame.unstableDsp.ambientPreset.cutoff, 3200, 'Deep DAW cutoff override must apply to frame');
+assert.ok(Math.abs(sculptedFrame.unstableDsp.droneBaseHz - 65.41) < 0.2, 'Musical root note override must set exact Hz');
+daw3.lockCurrentSound(sculptedFrame);
+assert.equal(daw3.compositionLock, true, 'Track Lock must lock current sound & patterns');
+console.log('   PASS: Unlimited weapon range, 2-word hints, 6 visible 3D sound sources, 9-lane velocity sequencer & Sound Inspector verified.');

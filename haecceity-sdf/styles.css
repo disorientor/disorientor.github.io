@@ -84,6 +84,48 @@ body {
   outline: none;
 }
 
+/* Minimal bottom-left 2-word weapon explanation & hovered 3D sound source callout */
+.weapon-hud-bl {
+  position: fixed;
+  left: 18px;
+  bottom: 16px;
+  z-index: 14;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.weapon-hint {
+  font-family: 'Departure Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: #3ad8e8;
+  text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.96), 0 0 8px rgba(0, 0, 0, 0.75);
+}
+
+.source-hover-hint {
+  font-family: 'Departure Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  color: #e4eeeb;
+  background: rgba(5, 8, 12, 0.62);
+  border-left: 2px solid #3ad8e8;
+  padding: 3px 7px;
+  display: none;
+  text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.95);
+}
+
+.source-hover-hint.is-visible {
+  display: inline-block;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .weapon-hud-bl {
+    bottom: 148px;
+  }
+}
+
 /* Transparent Mobile Touch Controls (strictly hidden on desktop) */
 .mobile-controls {
   display: none;
@@ -477,4 +519,82 @@ body {
 
 .daw-morph-slider {
   height: 18px;
+}
+
+/* Studio v3: 6-Ch Clickable Mixer Links, 9-Lane Velocity Grid & Sound Source Inspector */
+.daw-stem-link {
+  font-family: 'Departure Mono', 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline dotted rgba(228, 238, 235, 0.35);
+}
+
+.daw-stem-link:hover {
+  filter: brightness(1.3);
+}
+
+.daw-step-row-9 {
+  grid-template-columns: 30px repeat(16, 1fr) 20px 18px 18px 18px;
+  gap: 2px;
+}
+
+.daw-cell.is-ghost {
+  background: rgba(58, 216, 232, 0.22);
+  border-color: rgba(58, 216, 232, 0.45);
+}
+
+.daw-tiny {
+  padding: 1px 2px;
+  font-size: 9px;
+  height: 18px;
+  line-height: 1;
+}
+
+.daw-insp-body {
+  min-height: 180px;
+}
+
+.daw-insp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px 16px;
+}
+
+@media (max-width: 780px) {
+  .daw-insp-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.daw-insp-row {
+  display: grid;
+  grid-template-columns: 96px 1fr 74px;
+  gap: 8px;
+  align-items: center;
+}
+
+.daw-insp-val {
+  font-size: 10px;
+  color: #3ad8e8;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.daw-insp-name {
+  font-size: 10px;
+  color: #ece535;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.daw-totem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
 }

@@ -1,39 +1,58 @@
 /**
- * Hidden Tab-Toggleable Studio DAW + SDF-VM Live-Coder + A/B Morph Console (`daw-console.js`)
+ * Hidden Tab-Toggleable Studio DAW + Sound Source Inspector + SDF-VM Live-Coder (`daw-console.js`)
  *
- * Strictly zero pixels on screen until the user presses `Tab`.
- * Three compact studio tabs inside the hidden console:
- *  1. STUDIO: Transport, BPM Lock, Tap, Break/Kit, Quality, Master/Stem WAV Rec,
- *             DJ/Breakcore Performance FX (Tape Stop, Beat Repeat, Freeze, Bipolar Filter),
- *             4-Stem Mixer, 5x16 Step Grid, 8 Quantized Scene Banks, Spatial DAW (Step Ring,
- *             Path Looper, 3D Sound Totems, Sonar Ping, Portal Rift), Save Set & Share URL.
- *  2. VM // HEX: Live 32-instruction 128-byte SDF-VM bytecode disassembler & live-coder with
- *             live Crosshair / 8-Acoustic-Ray / Audio-Erosion highlights, Preset loaders,
- *             and 256-char Hex Tape Copy/Paste!
- *  3. MORPH // AUTO: Dual-Chamber A/B Morph Crossfader (with 4-bar Auto-LFO), Autonomous
- *             Cinema/Autopilot performance mode, WebMIDI & Gamepad status, and JSON Set I/O.
+ * Strictly zero pixels on screen until `Tab` (or `Enter` while aiming at a 3D Sound Source) is pressed.
+ * Four compact studio tabs:
+ *  1. STUDIO DAW: Transport, Track Lock, BPM Lock, Performance FX, 6-Channel Stem Mixer,
+ *                 Full 9-Lane x 16-Step Velocity Sequencer (Off/Ghost/Mid/Accent + Euclidean + Shift),
+ *                 8 Quantized Scene Banks, Spatial 3D DAW & 3D Sound Node toggle.
+ *  2. INSPECTOR: Deep precision Channel Strip for every individual sound source in the world
+ *                (KICK, BREAK, IDM, SYNTH, FX, ROOM & 3D TOTEMS) with musical note readouts & audition.
+ *  3. VM // HEX: Live 32-instruction 128-byte SDF-VM bytecode disassembler & live-coder.
+ *  4. MORPH // AUTO: Dual-Chamber A/B Morph Crossfader, Autonomous Cinema Mode, WebMIDI & JSON Set I/O.
  */
 
 import { HAECCEITY_BREAKS } from '../audio/haecceity-breaks.js';
-import { PATTERN_LANES, SCENE_SLOTS, STEP_COUNT } from '../daw/daw-engine.js';
-import { CHAMBER_PRESETS, INST_COUNT, OPCODE_META, disassembleInstruction, hex2 } from '../sdf/sdf-vm.js';
+import {
+  PATTERN_LANES,
+  SCENE_SLOTS,
+  SOUND_SOURCES,
+  STEP_COUNT,
+  TOTEM_NAMES,
+  hzToMidi,
+  midiToName,
+} from '../daw/daw-engine.js';
+import {
+  ARTIFACT_MODELS,
+  CHAMBER_PRESETS,
+  DRUM_KIT_NAMES,
+  DSP_ROUTINGS,
+  GLITCH_FX_MODELS,
+  IDM_MODEL_NAMES,
+  INST_COUNT,
+  KICK_RECIPE_NAMES,
+  OPCODE_META,
+  PSYCHO_MODELS,
+  disassembleInstruction,
+  hex2,
+} from '../sdf/sdf-vm.js';
 
-const KIT_NAMES = [
-  'BINARY RASTER', 'HYDRAULIC PISTON', 'WIRE RITUAL', 'CRATE DUST',
-  'SURGICAL BLADES', 'IRON FOUNDRY', 'GABBER CHOP', 'MICROSOUND',
-  'LOWERCASE FOLEY', 'COMB NEEDLE', 'AMEN VAULT', 'BONE ROOM',
-];
+const EUC_PRESETS = [4, 5, 7, 9, 11, 3];
 
 export class DawConsoleUI {
   constructor(rootEl, callbacks) {
     this.root = rootEl;
     this.cb = callbacks || {};
     this.isOpen = false;
-    this.activeTab = 'studio'; // 'studio' | 'vm' | 'morph'
+    this.activeTab = 'studio'; // 'studio' | 'inspector' | 'vm' | 'morph'
+    this.activeSourceId = 'kick';
     this.saveMode = false;
     this.cellEls = {};
+    this.eucIdx = {};
     this.sceneBtns = [];
     this.stemEls = {};
+    this.srcTabBtns = {};
+    this.inspCtrl = {};
     this.vmRows = [];
     this.statusFlashTimer = null;
 
@@ -61,7 +80,12 @@ export class DawConsoleUI {
     headBar.className = 'daw-bar daw-tabs-bar';
 
     this.tabBtns = {};
-    for (const [id, label] of [['studio', '01 STUDIO DAW'], ['vm', '02 VM // HEX'], ['morph', '03 MORPH // AUTO']]) {
+    for (const [id, label] of [
+      ['studio', '01 STUDIO'],
+      ['inspector', '02 INSPECTOR'],
+      ['vm', '03 VM // HEX'],
+      ['morph', '04 MORPH'],
+    ]) {
       const b = this.makeBtn(label, () => this.setTab(id), 'daw-tab-btn');
       this.tabBtns[id] = b;
       headBar.appendChild(b);
@@ -71,6 +95,9 @@ export class DawConsoleUI {
     this.statusLbl.className = 'daw-status-lbl';
     this.statusLbl.textContent = 'READY';
 
+    this.lockTrackBtn = this.makeBtn('LOCK:OFF', () => {
+      this.cb.onToggleCompositionLock?.();
+    });
     this.qualBtn = this.makeBtn('GFX:AUTO', () => this.cb.onCycleQuality?.());
     this.shareBtn = this.makeBtn('SHARE URL', () => {
       const ok = this.cb.onCopyShareUrl?.();
@@ -78,7 +105,7 @@ export class DawConsoleUI {
     });
     this.closeBtn = this.makeBtn('CLOSE [TAB]', () => this.setOpen(false));
 
-    headBar.append(this.statusLbl, this.qualBtn, this.shareBtn, this.closeBtn);
+    headBar.append(this.statusLbl, this.lockTrackBtn, this.qualBtn, this.shareBtn, this.closeBtn);
     panel.appendChild(headBar);
 
     // =========================================================================
@@ -87,7 +114,6 @@ export class DawConsoleUI {
     this.studioView = document.createElement('div');
     this.studioView.className = 'daw-view';
 
-    // 1A. Transport / Tempo / Break / Kit / Recording
     const topBar = document.createElement('div');
     topBar.className = 'daw-bar';
     this.playBtn = this.makeBtn('PLAY', () => this.cb.onTogglePlay?.());
@@ -109,7 +135,7 @@ export class DawConsoleUI {
     );
     this.studioView.appendChild(topBar);
 
-    // 1B. DJ / Breakcore Performance FX Deck
+    // Performance FX Deck
     const perfBox = document.createElement('div');
     perfBox.className = 'daw-section daw-perf-bar';
     const perfRow = document.createElement('div');
@@ -161,7 +187,7 @@ export class DawConsoleUI {
     perfBox.appendChild(perfRow);
     this.studioView.appendChild(perfBox);
 
-    // 1C. Middle Row: 4-Channel Stem Mixer + 5x16 Step Sequencer
+    // Middle Row: 6-Channel Independent Stem Mixer + Full 9x16 Velocity Step Sequencer
     const midRow = document.createElement('div');
     midRow.className = 'daw-mid';
 
@@ -169,20 +195,24 @@ export class DawConsoleUI {
     mixBox.className = 'daw-section daw-mixer';
     const mixTitle = document.createElement('div');
     mixTitle.className = 'daw-sec-title';
-    mixTitle.textContent = 'STEM MIXER';
+    mixTitle.textContent = '6-CH MIXER (CLICK TO EDIT)';
     mixBox.appendChild(mixTitle);
 
-    for (const st of [
-      { id: 'kick', label: 'KICK' },
-      { id: 'drum', label: 'BREAK' },
-      { id: 'unstable', label: 'SYNTH' },
-      { id: 'chamber', label: 'ROOM' },
-    ]) {
+    for (const src of SOUND_SOURCES) {
       const row = document.createElement('div');
       row.className = 'daw-stem-row';
-      const lbl = document.createElement('span');
-      lbl.className = 'daw-stem-lbl';
-      lbl.textContent = st.label;
+
+      const lblBtn = document.createElement('button');
+      lblBtn.type = 'button';
+      lblBtn.className = 'daw-stem-link';
+      lblBtn.style.color = src.color;
+      lblBtn.textContent = src.label;
+      lblBtn.title = `Open ${src.label} Inspector`;
+      lblBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        lblBtn.blur();
+        this.openInspectorFor(src.id);
+      });
 
       const slider = document.createElement('input');
       slider.type = 'range';
@@ -192,55 +222,79 @@ export class DawConsoleUI {
       slider.value = '0.6';
       slider.className = 'daw-slider';
       slider.addEventListener('input', () => {
-        this.cb.onStemGain?.(st.id, parseFloat(slider.value));
+        this.cb.onStemGain?.(src.id, parseFloat(slider.value));
       });
 
-      const muteBtn = this.makeBtn('M', () => this.cb.onStemMute?.(st.id), 'daw-mini');
-      const soloBtn = this.makeBtn('S', () => this.cb.onStemSolo?.(st.id), 'daw-mini');
+      const muteBtn = this.makeBtn('M', () => this.cb.onStemMute?.(src.id), 'daw-mini');
+      const soloBtn = this.makeBtn('S', () => this.cb.onStemSolo?.(src.id), 'daw-mini');
 
-      row.append(lbl, slider, muteBtn, soloBtn);
+      row.append(lblBtn, slider, muteBtn, soloBtn);
       mixBox.appendChild(row);
-      this.stemEls[st.id] = { slider, muteBtn, soloBtn };
+      this.stemEls[src.id] = { lblBtn, slider, muteBtn, soloBtn };
     }
     midRow.appendChild(mixBox);
 
+    // 9x16 Velocity Step Sequencer (LMB cycles Ghost/Mid/Accent, RMB clears)
     const seqBox = document.createElement('div');
     seqBox.className = 'daw-section daw-seq';
     const seqHead = document.createElement('div');
     seqHead.className = 'daw-sec-head';
     const seqTitle = document.createElement('span');
     seqTitle.className = 'daw-sec-title';
-    seqTitle.textContent = '16-STEP BREAK SEQUENCER';
-    const clrSeqBtn = this.makeBtn('RESET GRID', () => this.cb.onClearSteps?.(), 'daw-mini');
-    seqHead.append(seqTitle, clrSeqBtn);
+    seqTitle.textContent = '9-LANE VELOCITY SEQUENCER (LMB:VEL · RMB:CLR · E:EUCLID)';
+    const clrAllBtn = this.makeBtn('CLEAR ALL', () => this.cb.onClearAllLanes?.(), 'daw-mini');
+    const rstSeqBtn = this.makeBtn('AUTO GROOVE', () => this.cb.onClearSteps?.(), 'daw-mini');
+    const seqBtns = document.createElement('div');
+    seqBtns.className = 'daw-bar';
+    seqBtns.append(clrAllBtn, rstSeqBtn);
+    seqHead.append(seqTitle, seqBtns);
     seqBox.appendChild(seqHead);
 
     for (const lane of PATTERN_LANES) {
       const row = document.createElement('div');
-      row.className = 'daw-step-row';
+      row.className = 'daw-step-row daw-step-row-9';
       const lbl = document.createElement('span');
       lbl.className = 'daw-lane-lbl';
       lbl.textContent = lane.label;
       row.appendChild(lbl);
 
       this.cellEls[lane.id] = [];
+      this.eucIdx[lane.id] = 0;
       for (let s = 0; s < STEP_COUNT; s++) {
         const cell = document.createElement('button');
         cell.type = 'button';
         cell.className = 'daw-cell' + ((s % 4 === 0) ? ' is-beat' : '');
         cell.addEventListener('click', () => {
           cell.blur();
-          this.cb.onToggleStep?.(lane.id, s);
+          this.cb.onCycleStepVel?.(lane.id, s);
+        });
+        cell.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cb.onClearStepCell?.(lane.id, s);
         });
         row.appendChild(cell);
         this.cellEls[lane.id].push(cell);
       }
+
+      // Per-lane Euclidean + Shift + Clear mini buttons
+      const eucBtn = this.makeBtn('E', () => {
+        const hits = EUC_PRESETS[this.eucIdx[lane.id] % EUC_PRESETS.length];
+        this.eucIdx[lane.id]++;
+        this.cb.onEuclideanLane?.(lane.id, hits);
+        this.flashStatus(`${lane.label} EUCLID ${hits}/16`);
+      }, 'daw-tiny');
+      const shL = this.makeBtn('<', () => this.cb.onShiftLane?.(lane.id, -1), 'daw-tiny');
+      const shR = this.makeBtn('>', () => this.cb.onShiftLane?.(lane.id, 1), 'daw-tiny');
+      const clrL = this.makeBtn('×', () => this.cb.onClearLane?.(lane.id), 'daw-tiny');
+      row.append(eucBtn, shL, shR, clrL);
+
       seqBox.appendChild(row);
     }
     midRow.appendChild(seqBox);
     this.studioView.appendChild(midRow);
 
-    // 1D. Bottom Row: 8 Quantized Scene Banks + Spatial 3D DAW
+    // Bottom Row: 8 Quantized Scene Banks + Spatial 3D DAW
     const botRow = document.createElement('div');
     botRow.className = 'daw-bot';
 
@@ -284,6 +338,7 @@ export class DawConsoleUI {
 
     const spBtns = document.createElement('div');
     spBtns.className = 'daw-spatial-btns';
+    this.nodesVisBtn = this.makeBtn('3D NODES', () => this.cb.onToggleSoundNodes?.());
     this.stepRingBtn = this.makeBtn('STEP RING [O]', () => this.cb.onToggleStepRing?.());
     this.pathBtn = this.makeBtn('PATH [T]', () => this.cb.onTogglePath?.());
     this.clrPathBtn = this.makeBtn('CLR PATH', () => this.cb.onClearPath?.());
@@ -291,13 +346,42 @@ export class DawConsoleUI {
     this.clrTotemBtn = this.makeBtn('CLR TTM', () => this.cb.onClearTotems?.());
     this.sonarBtn = this.makeBtn('SONAR [I]', () => this.cb.onTriggerSonar?.());
     this.portalBtn = this.makeBtn('PORTAL', () => this.cb.onSpawnPortal?.());
-    spBtns.append(this.stepRingBtn, this.pathBtn, this.clrPathBtn, this.totemBtn, this.clrTotemBtn, this.sonarBtn, this.portalBtn);
+    spBtns.append(this.nodesVisBtn, this.stepRingBtn, this.pathBtn, this.clrPathBtn, this.totemBtn, this.clrTotemBtn, this.sonarBtn, this.portalBtn);
     spatialBox.appendChild(spBtns);
     botRow.appendChild(spatialBox);
     this.studioView.appendChild(botRow);
 
     // =========================================================================
-    // VIEW 2: VM // HEX LIVE-CODER (32 INSTRUCTIONS x 4 BYTES)
+    // VIEW 2: DEEP SOUND SOURCE INSPECTOR (CHANNEL STRIP PER 3D AUDIO ENGINE)
+    // =========================================================================
+    this.inspectorView = document.createElement('div');
+    this.inspectorView.className = 'daw-view';
+
+    const srcBar = document.createElement('div');
+    srcBar.className = 'daw-bar';
+    for (const src of SOUND_SOURCES) {
+      const b = this.makeBtn(src.label, () => this.selectInspectorSource(src.id));
+      b.style.borderBottom = `2px solid ${src.color}`;
+      this.srcTabBtns[src.id] = b;
+      srcBar.appendChild(b);
+    }
+    this.inspResetBtn = this.makeBtn('RESET TO AUTO', () => {
+      this.cb.onResetSourceOverrides?.(this.activeSourceId);
+      this.flashStatus(`${this.activeSourceId.toUpperCase()} RESET`);
+    }, 'daw-mini');
+    this.inspAuditionBtn = this.makeBtn('AUDITION', () => {
+      this.cb.onAuditionSource?.(this.activeSourceId);
+    }, 'daw-mini');
+    srcBar.append(this.inspResetBtn, this.inspAuditionBtn);
+    this.inspectorView.appendChild(srcBar);
+
+    this.inspBody = document.createElement('div');
+    this.inspBody.className = 'daw-section daw-insp-body';
+    this.buildInspectorPanes();
+    this.inspectorView.appendChild(this.inspBody);
+
+    // =========================================================================
+    // VIEW 3: VM // HEX LIVE-CODER (32 INSTRUCTIONS x 4 BYTES)
     // =========================================================================
     this.vmView = document.createElement('div');
     this.vmView.className = 'daw-view';
@@ -388,12 +472,11 @@ export class DawConsoleUI {
     this.vmView.appendChild(vmGrid);
 
     // =========================================================================
-    // VIEW 3: MORPH // AUTO // MIDI
+    // VIEW 4: MORPH // AUTO // MIDI
     // =========================================================================
     this.morphView = document.createElement('div');
     this.morphView.className = 'daw-view';
 
-    // 3A. Dual-Chamber A/B Morph Crossfader
     const morphBox = document.createElement('div');
     morphBox.className = 'daw-section';
     const morphHead = document.createElement('div');
@@ -429,7 +512,6 @@ export class DawConsoleUI {
     morphBox.appendChild(morphRow);
     this.morphView.appendChild(morphBox);
 
-    // 3B. Autonomous Cinema / Autopilot Mode
     const autoBox = document.createElement('div');
     autoBox.className = 'daw-section';
     const autoTitle = document.createElement('div');
@@ -445,7 +527,6 @@ export class DawConsoleUI {
     autoBox.appendChild(autoRow);
     this.morphView.appendChild(autoBox);
 
-    // 3C. Hardware MIDI + Gamepad + JSON Set Export/Import
     const hwBox = document.createElement('div');
     hwBox.className = 'daw-section';
     const hwTitle = document.createElement('div');
@@ -483,14 +564,179 @@ export class DawConsoleUI {
     hwBox.appendChild(hwRow);
     this.morphView.appendChild(hwBox);
 
-    panel.append(this.studioView, this.vmView, this.morphView);
+    panel.append(this.studioView, this.inspectorView, this.vmView, this.morphView);
     this.root.appendChild(panel);
     this.setTab('studio');
+    this.selectInspectorSource('kick');
+  }
+
+  makeSliderControl(parent, key, label, min, max, step, onChange) {
+    const row = document.createElement('div');
+    row.className = 'daw-insp-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'daw-stem-lbl';
+    lbl.textContent = label;
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = String(min);
+    slider.max = String(max);
+    slider.step = String(step);
+    slider.value = String(min);
+    slider.className = 'daw-slider';
+    const valEl = document.createElement('span');
+    valEl.className = 'daw-insp-val';
+    valEl.textContent = '0';
+    slider.addEventListener('input', () => {
+      onChange(parseFloat(slider.value));
+    });
+    row.append(lbl, slider, valEl);
+    parent.appendChild(row);
+    this.inspCtrl[key] = { slider, valEl };
+  }
+
+  makeCyclerControl(parent, key, label, onPrev, onNext) {
+    const row = document.createElement('div');
+    row.className = 'daw-insp-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'daw-stem-lbl';
+    lbl.textContent = label;
+    const ctrl = document.createElement('div');
+    ctrl.className = 'daw-bar';
+    const prev = this.makeBtn('<', onPrev, 'daw-mini');
+    const nameEl = document.createElement('span');
+    nameEl.className = 'daw-insp-name';
+    nameEl.textContent = '--';
+    const next = this.makeBtn('>', onNext, 'daw-mini');
+    ctrl.append(prev, nameEl, next);
+    row.append(lbl, ctrl);
+    parent.appendChild(row);
+    this.inspCtrl[key] = { nameEl };
+  }
+
+  buildInspectorPanes() {
+    this.inspPanes = {};
+
+    // --- KICK PANE ---
+    const pKick = document.createElement('div');
+    pKick.className = 'daw-insp-grid';
+    this.makeCyclerControl(pKick, 'kickRecipe', 'RECIPE',
+      () => this.cb.onStepOverrideChoice?.('kickRecipe', -1, 8),
+      () => this.cb.onStepOverrideChoice?.('kickRecipe', 1, 8)
+    );
+    this.makeSliderControl(pKick, 'kickPitchMidi', 'PITCH NOTE', 22, 56, 1, (v) => this.cb.onSetSoundOverride?.('kickPitchMidi', v));
+    this.makeSliderControl(pKick, 'kickDecayMs', 'DECAY MS', 80, 950, 10, (v) => this.cb.onSetSoundOverride?.('kickDecayMs', v));
+    this.makeSliderControl(pKick, 'kickSub', 'SUB BODY', 0, 1.25, 0.02, (v) => this.cb.onSetSoundOverride?.('kickSub', v));
+    this.makeSliderControl(pKick, 'kickDrive', 'DRIVE', 0, 1.0, 0.02, (v) => this.cb.onSetSoundOverride?.('kickDrive', v));
+    this.makeSliderControl(pKick, 'kickClick', 'CLICK PUNCH', 0, 1.4, 0.02, (v) => this.cb.onSetSoundOverride?.('kickClick', v));
+    this.inspPanes.kick = pKick;
+
+    // --- BREAK / DRUMS PANE ---
+    const pDrum = document.createElement('div');
+    pDrum.className = 'daw-insp-grid';
+    this.makeCyclerControl(pDrum, 'kitIndex', 'DRUM KIT',
+      () => this.cb.onStepOverrideChoice?.('kitIndex', -1, 12),
+      () => this.cb.onStepOverrideChoice?.('kitIndex', 1, 12)
+    );
+    this.makeCyclerControl(pDrum, 'breakChoice', 'BREAK GROOVE',
+      () => this.cb.onCycleBreakDir?.(-1),
+      () => this.cb.onCycleBreakDir?.(1)
+    );
+    this.makeSliderControl(pDrum, 'drumPitchShift', 'PITCH (ST)', -12, 12, 0.5, (v) => this.cb.onSetSoundOverride?.('drumPitchShift', v));
+    this.inspPanes.drum = pDrum;
+
+    // --- IDM PANE ---
+    const pIdm = document.createElement('div');
+    pIdm.className = 'daw-insp-grid';
+    this.makeCyclerControl(pIdm, 'idmModel', 'IDM MODEL',
+      () => this.cb.onStepOverrideChoice?.('idmModel', -1, 7),
+      () => this.cb.onStepOverrideChoice?.('idmModel', 1, 7)
+    );
+    this.makeSliderControl(pIdm, 'idmWet', 'IDM WET', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('idmWet', v));
+    this.makeSliderControl(pIdm, 'idmAmount', 'STUTTER AMT', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('idmAmount', v));
+    this.inspPanes.idm = pIdm;
+
+    // --- SYNTH (UNSTABLE + PAD) PANE ---
+    const pSynth = document.createElement('div');
+    pSynth.className = 'daw-insp-grid';
+    this.makeCyclerControl(pSynth, 'routingIndex', 'DSP ROUTING',
+      () => this.cb.onStepOverrideChoice?.('routingIndex', -1, 8),
+      () => this.cb.onStepOverrideChoice?.('routingIndex', 1, 8)
+    );
+    this.makeSliderControl(pSynth, 'droneMidi', 'ROOT NOTE', 24, 72, 1, (v) => this.cb.onSetSoundOverride?.('droneMidi', v));
+    this.makeSliderControl(pSynth, 'cutoffHz', 'FILTER CUTOFF', 120, 7600, 20, (v) => this.cb.onSetSoundOverride?.('cutoffHz', v));
+    this.makeSliderControl(pSynth, 'res', 'RESONANCE', 0.05, 0.92, 0.02, (v) => this.cb.onSetSoundOverride?.('res', v));
+    this.makeSliderControl(pSynth, 'fmIndex', 'FM INDEX', 0, 5.5, 0.05, (v) => this.cb.onSetSoundOverride?.('fmIndex', v));
+    this.makeSliderControl(pSynth, 'shaperDrive', 'SHAPER DRIVE', 0, 1.0, 0.02, (v) => this.cb.onSetSoundOverride?.('shaperDrive', v));
+    this.makeSliderControl(pSynth, 'fbGain', 'FEEDBACK', 0.05, 0.86, 0.02, (v) => this.cb.onSetSoundOverride?.('fbGain', v));
+    this.makeSliderControl(pSynth, 'bitDepth', 'BIT DEPTH', 4, 16, 1, (v) => this.cb.onSetSoundOverride?.('bitDepth', v));
+    this.makeSliderControl(pSynth, 'srDivider', 'SR DIVIDER', 1, 16, 1, (v) => this.cb.onSetSoundOverride?.('srDivider', v));
+    this.inspPanes.unstable = pSynth;
+
+    // --- MASTER FX PANE ---
+    const pFx = document.createElement('div');
+    pFx.className = 'daw-insp-grid';
+    this.makeCyclerControl(pFx, 'glitchModel', 'GLITCH MODEL',
+      () => this.cb.onStepOverrideChoice?.('glitchModel', -1, 6),
+      () => this.cb.onStepOverrideChoice?.('glitchModel', 1, 6)
+    );
+    this.makeSliderControl(pFx, 'glitchWet', 'GLITCH WET', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('glitchWet', v));
+    this.makeSliderControl(pFx, 'chopWet', 'CHOP/SCREW', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('chopWet', v));
+    this.makeSliderControl(pFx, 'chopRate', 'CHOP RATE', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('chopRate', v));
+    this.makeCyclerControl(pFx, 'artifactModel', 'ARTIFACT',
+      () => this.cb.onStepOverrideChoice?.('artifactModel', -1, 4),
+      () => this.cb.onStepOverrideChoice?.('artifactModel', 1, 4)
+    );
+    this.makeSliderControl(pFx, 'artifactWet', 'ARTIFACT WET', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('artifactWet', v));
+    this.makeCyclerControl(pFx, 'psychoModel', 'PSYCHO 3D',
+      () => this.cb.onStepOverrideChoice?.('psychoModel', -1, 5),
+      () => this.cb.onStepOverrideChoice?.('psychoModel', 1, 5)
+    );
+    this.makeSliderControl(pFx, 'psychoWet', 'PSYCHO WET', 0, 1, 0.02, (v) => this.cb.onSetSoundOverride?.('psychoWet', v));
+    this.inspPanes.fx = pFx;
+
+    // --- ROOM & 3D SOUND TOTEMS PANE ---
+    const pRoom = document.createElement('div');
+    pRoom.className = 'daw-view';
+    const roomBtns = document.createElement('div');
+    roomBtns.className = 'daw-bar';
+    this.inspFreezeBtn = this.makeBtn('CHAMBER FREEZE', () => this.cb.onToggleFreeze?.());
+    this.inspErodeBtn = this.makeBtn('AUTO-ERODE: ON', () => this.cb.onToggleAutoErode?.());
+    const dropTtm = this.makeBtn('+ DROP 3D TOTEM [Y]', () => this.cb.onDropTotem?.());
+    roomBtns.append(this.inspFreezeBtn, this.inspErodeBtn, dropTtm);
+    pRoom.appendChild(roomBtns);
+
+    this.totemListEl = document.createElement('div');
+    this.totemListEl.className = 'daw-totem-list';
+    pRoom.appendChild(this.totemListEl);
+    this.inspPanes.chamber = pRoom;
+
+    for (const pane of Object.values(this.inspPanes)) {
+      this.inspBody.appendChild(pane);
+    }
+  }
+
+  selectInspectorSource(sourceId) {
+    if (!this.inspPanes[sourceId]) return;
+    this.activeSourceId = sourceId;
+    for (const [id, pane] of Object.entries(this.inspPanes)) {
+      pane.style.display = id === sourceId ? '' : 'none';
+    }
+    for (const [id, btn] of Object.entries(this.srcTabBtns)) {
+      btn.classList.toggle('is-on', id === sourceId);
+    }
+    this.cb.onSelectSource?.(sourceId);
+  }
+
+  openInspectorFor(sourceId) {
+    this.setOpen(true);
+    this.setTab('inspector');
+    this.selectInspectorSource(sourceId);
   }
 
   setTab(tabId) {
     this.activeTab = tabId;
     this.studioView.style.display = tabId === 'studio' ? 'flex' : 'none';
+    this.inspectorView.style.display = tabId === 'inspector' ? 'flex' : 'none';
     this.vmView.style.display = tabId === 'vm' ? 'flex' : 'none';
     this.morphView.style.display = tabId === 'morph' ? 'flex' : 'none';
     for (const [id, btn] of Object.entries(this.tabBtns)) {
@@ -558,15 +804,24 @@ export class DawConsoleUI {
     return this.isOpen;
   }
 
+  syncSlider(key, val, fmt) {
+    const c = this.inspCtrl[key];
+    if (!c) return;
+    if (document.activeElement !== c.slider) c.slider.value = String(val);
+    c.valEl.textContent = fmt ? fmt(val) : String(val);
+  }
+
   sync(state) {
     if (!this.isOpen || !this.root) return;
     const {
       daw, playing, breakCycleIdx, kitIndex, recording, recSec, recStems,
       breakName, qualityMode, tape, hoverInst, writeInst, rayInstSet,
-      cinemaMode, cinemaMutate, morphLfo, midiCtrl,
+      cinemaMode, cinemaMutate, morphLfo, midiCtrl, frame, autoErode,
     } = state;
 
     this.qualBtn.textContent = `GFX:${String(qualityMode || 'auto').toUpperCase()}`;
+    this.lockTrackBtn.textContent = daw.compositionLock ? 'LOCK:ON' : 'LOCK:OFF';
+    this.lockTrackBtn.classList.toggle('is-warn', !!daw.compositionLock);
 
     if (this.activeTab === 'studio') {
       this.playBtn.textContent = playing ? 'STOP' : 'PLAY';
@@ -578,7 +833,7 @@ export class DawConsoleUI {
       const bLabel = breakCycleIdx >= 0 ? HAECCEITY_BREAKS[breakCycleIdx]?.name : (breakName || 'AUTO');
       this.breakBtn.textContent = `BRK:${String(bLabel).slice(0, 12).toUpperCase()}`;
 
-      const kName = KIT_NAMES[kitIndex] || `KIT ${kitIndex}`;
+      const kName = (DRUM_KIT_NAMES[kitIndex] || `KIT ${kitIndex}`).replace(/^\d+\s+/, '');
       this.kitBtn.textContent = `KIT:${kName.slice(0, 10)}`;
 
       this.recBtn.textContent = recording ? `REC ${recSec.toFixed(1)}s` : 'REC WAV [V]';
@@ -586,7 +841,6 @@ export class DawConsoleUI {
       this.stemsRecBtn.textContent = recStems ? 'MODE:STEMS' : 'MODE:MIX';
       this.stemsRecBtn.classList.toggle('is-on', !!recStems);
 
-      // Performance FX
       this.tapeStopBtn.classList.toggle('is-rec', !!daw.perfFx.tapeStop);
       this.rep8Btn.classList.toggle('is-warn', daw.perfFx.beatRepeatDiv === 8);
       this.rep16Btn.classList.toggle('is-warn', daw.perfFx.beatRepeatDiv === 16);
@@ -596,7 +850,6 @@ export class DawConsoleUI {
         this.djFilterSlider.value = String(daw.perfFx.djFilter || 0);
       }
 
-      // Stem Mixer
       for (const [id, els] of Object.entries(this.stemEls)) {
         const ch = daw.mixer[id];
         if (!ch) continue;
@@ -605,7 +858,6 @@ export class DawConsoleUI {
         els.soloBtn.classList.toggle('is-on', ch.solo);
       }
 
-      // 5x16 Step Grid
       for (const lane of PATTERN_LANES) {
         const cells = this.cellEls[lane.id];
         const vals = daw.effectivePattern[lane.id];
@@ -613,13 +865,16 @@ export class DawConsoleUI {
         for (let s = 0; s < STEP_COUNT; s++) {
           const c = cells[s];
           const v = vals[s] || 0;
-          c.classList.toggle('is-active', v > 0.05);
-          c.classList.toggle('is-accent', lane.id === 'kick' ? v >= 2 : v >= 0.85);
+          const isGhost = lane.id !== 'kick' && v > 0.05 && v < 0.55;
+          const isMid = lane.id === 'kick' ? (v === 1) : (v >= 0.55 && v < 0.88);
+          const isAcc = lane.id === 'kick' ? (v >= 2) : (v >= 0.88);
+          c.classList.toggle('is-ghost', isGhost);
+          c.classList.toggle('is-active', isMid);
+          c.classList.toggle('is-accent', isAcc);
           c.classList.toggle('is-now', playing && s === daw.currentStep);
         }
       }
 
-      // 8 Scene Banks
       for (let i = 0; i < SCENE_SLOTS; i++) {
         const btn = this.sceneBtns[i];
         const sc = daw.scenes[i];
@@ -629,7 +884,7 @@ export class DawConsoleUI {
         btn.textContent = daw.queuedSceneSlot === i ? `S${i + 1}*` : (sc ? `S${i + 1}` : `·${i + 1}`);
       }
 
-      // Spatial DAW buttons
+      this.nodesVisBtn.classList.toggle('is-on', !!daw.showSoundNodes);
       this.stepRingBtn.classList.toggle('is-on', daw.stepRing.active);
       const pm = daw.pathLooper.mode;
       this.pathBtn.textContent = pm === 'recording' ? 'PATH:REC' : (pm === 'playing' ? 'PATH:LOOP' : 'PATH [T]');
@@ -637,6 +892,63 @@ export class DawConsoleUI {
       this.pathBtn.classList.toggle('is-on', pm === 'playing');
       this.totemBtn.textContent = `TOTEM(${daw.totems.length}/4) [Y]`;
       this.totemBtn.classList.toggle('is-on', daw.totems.length > 0);
+    } else if (this.activeTab === 'inspector' && frame) {
+      const ov = daw.soundOverrides;
+      // Kick
+      const kRec = ov.kickRecipe ?? frame.kick?.recipe ?? 0;
+      if (this.inspCtrl.kickRecipe) this.inspCtrl.kickRecipe.nameEl.textContent = KICK_RECIPE_NAMES[kRec] || String(kRec);
+      this.syncSlider('kickPitchMidi', ov.kickPitchMidi ?? frame.kick?.pitchMidi ?? 34, (v) => midiToName(v));
+      this.syncSlider('kickDecayMs', ov.kickDecayMs ?? frame.kick?.decayMs ?? 300, (v) => `${Math.round(v)}ms`);
+      this.syncSlider('kickSub', ov.kickSub ?? frame.kick?.sub ?? 0.72, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('kickDrive', ov.kickDrive ?? frame.kick?.drive1 ?? 0.45, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('kickClick', ov.kickClick ?? frame.kick?.click ?? 0.9, (v) => `${Math.round(v * 100)}%`);
+
+      // Break / Drums
+      const kIdx = ov.kitIndex ?? frame.kitIndex ?? 0;
+      if (this.inspCtrl.kitIndex) this.inspCtrl.kitIndex.nameEl.textContent = DRUM_KIT_NAMES[kIdx] || String(kIdx);
+      if (this.inspCtrl.breakChoice) {
+        const bName = breakCycleIdx >= 0 ? HAECCEITY_BREAKS[breakCycleIdx]?.name : `${breakName || 'AUTO'} (AUTO)`;
+        this.inspCtrl.breakChoice.nameEl.textContent = String(bName).toUpperCase();
+      }
+      this.syncSlider('drumPitchShift', ov.drumPitchShift ?? frame.drumPitchShift ?? 0, (v) => `${v > 0 ? '+' : ''}${Number(v).toFixed(1)}st`);
+
+      // IDM
+      const idmM = ov.idmModel ?? frame.idm?.model ?? 0;
+      if (this.inspCtrl.idmModel) this.inspCtrl.idmModel.nameEl.textContent = IDM_MODEL_NAMES[idmM] || String(idmM);
+      this.syncSlider('idmWet', ov.idmWet ?? frame.idm?.wet ?? 0, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('idmAmount', ov.idmAmount ?? frame.idm?.amount ?? 0.3, (v) => `${Math.round(v * 100)}%`);
+
+      // Synth
+      const rt = ov.routingIndex ?? frame.unstableDsp?.routingIndex ?? 0;
+      if (this.inspCtrl.routingIndex) this.inspCtrl.routingIndex.nameEl.textContent = DSP_ROUTINGS[rt] || `R${rt}`;
+      const dMidi = ov.droneMidi ?? hzToMidi(frame.unstableDsp?.droneBaseHz ?? 55);
+      this.syncSlider('droneMidi', dMidi, (v) => `${midiToName(v)} (${Math.round(frame.unstableDsp?.droneBaseHz ?? 55)}Hz)`);
+      this.syncSlider('cutoffHz', ov.cutoffHz ?? frame.unstableDsp?.ambientPreset?.cutoff ?? 1600, (v) => `${Math.round(v)}Hz`);
+      this.syncSlider('res', ov.res ?? frame.unstableDsp?.ambientPreset?.res ?? 0.25, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('fmIndex', ov.fmIndex ?? frame.unstableParams?.fmIndex ?? 0.8, (v) => Number(v).toFixed(2));
+      this.syncSlider('shaperDrive', ov.shaperDrive ?? frame.unstableParams?.shaperDrive ?? 0.3, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('fbGain', ov.fbGain ?? frame.unstableParams?.fbGain ?? 0.25, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('bitDepth', ov.bitDepth ?? frame.unstableDsp?.bitDepth ?? 16, (v) => `${Math.round(v)}b`);
+      this.syncSlider('srDivider', ov.srDivider ?? frame.unstableDsp?.srDivider ?? 1, (v) => `${Math.round(v)}x`);
+
+      // FX
+      const glM = ov.glitchModel ?? frame.glitch?.model ?? 0;
+      if (this.inspCtrl.glitchModel) this.inspCtrl.glitchModel.nameEl.textContent = GLITCH_FX_MODELS[glM] || String(glM);
+      this.syncSlider('glitchWet', ov.glitchWet ?? frame.glitch?.wet ?? 0, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('chopWet', ov.chopWet ?? frame.chopScrew?.wet ?? 0, (v) => `${Math.round(v * 100)}%`);
+      this.syncSlider('chopRate', ov.chopRate ?? frame.chopScrew?.p0 ?? 0.3, (v) => `${Math.round(v * 100)}%`);
+      const artM = ov.artifactModel ?? frame.artifact?.model ?? 0;
+      if (this.inspCtrl.artifactModel) this.inspCtrl.artifactModel.nameEl.textContent = ARTIFACT_MODELS[artM] || String(artM);
+      this.syncSlider('artifactWet', ov.artifactWet ?? frame.artifact?.wet ?? 0, (v) => `${Math.round(v * 100)}%`);
+      const psyM = ov.psychoModel ?? frame.psychoacoustics?.model ?? 0;
+      if (this.inspCtrl.psychoModel) this.inspCtrl.psychoModel.nameEl.textContent = PSYCHO_MODELS[psyM] || String(psyM);
+      this.syncSlider('psychoWet', ov.psychoWet ?? frame.psychoacoustics?.wet ?? 0, (v) => `${Math.round(v * 100)}%`);
+
+      // Room & Totems
+      this.inspFreezeBtn.classList.toggle('is-on', !!daw.perfFx.freeze);
+      this.inspErodeBtn.textContent = autoErode ? 'AUTO-ERODE: ON' : 'AUTO-ERODE: OFF';
+      this.inspErodeBtn.classList.toggle('is-on', !!autoErode);
+      this.syncTotemList(daw.totems);
     } else if (this.activeTab === 'vm' && tape) {
       for (let i = 0; i < INST_COUNT; i++) {
         const r = this.vmRows[i];
@@ -673,5 +985,42 @@ export class DawConsoleUI {
         this.midiInfo.textContent = `MIDI: ${midiCtrl.midiStatus}${lastStr} | PAD: ${padStr}`;
       }
     }
+  }
+
+  syncTotemList(totems) {
+    if (!this.totemListEl) return;
+    const sig = totems.map((t) => `${t.type}:${t.pitch.toFixed(2)}`).join('|');
+    if (this._lastTotemSig === sig) return;
+    this._lastTotemSig = sig;
+    this.totemListEl.innerHTML = '';
+    if (totems.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'daw-stem-lbl';
+      empty.textContent = 'NO 3D SOUND TOTEMS PLACED YET — PRESS [Y] IN WORLD TO DROP ONE!';
+      this.totemListEl.appendChild(empty);
+      return;
+    }
+    totems.forEach((tm, idx) => {
+      const row = document.createElement('div');
+      row.className = 'daw-insp-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'daw-stem-lbl';
+      lbl.textContent = `T${idx + 1} · ${TOTEM_NAMES[tm.type] || 'VOICE'}`;
+
+      const voiceBtn = this.makeBtn('VOICE', () => this.cb.onEditTotem?.(idx, 'mutate'), 'daw-mini');
+      const slider = document.createElement('input');
+      slider.type = 'range';
+      slider.min = '0';
+      slider.max = '1';
+      slider.step = '0.02';
+      slider.value = String(tm.pitch);
+      slider.className = 'daw-slider';
+      slider.addEventListener('input', () => {
+        this.cb.onSetTotemPitch?.(idx, parseFloat(slider.value));
+      });
+      const delBtn = this.makeBtn('DEL', () => this.cb.onEditTotem?.(idx, 'nop'), 'daw-mini');
+      row.append(lbl, slider, voiceBtn, delBtn);
+      this.totemListEl.appendChild(row);
+    });
   }
 }

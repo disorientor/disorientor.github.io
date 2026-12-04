@@ -9,12 +9,12 @@
  */
 
 export const WEAPON_DEFS = {
-  mutate:  { idx: 1, code: '01:MUT', name: 'TRANS-FORK',    color: '#3ad8e8', rgb: [0.23, 0.85, 0.91], accent: '#96f7be', accentRgb: [0.59, 0.97, 0.75], recoil: 0.95 },
-  carve:   { idx: 2, code: '02:SUB', name: 'BORE-LANCE',    color: '#ff5436', rgb: [1.00, 0.33, 0.21], accent: '#ffba52', accentRgb: [1.00, 0.73, 0.32], recoil: 1.45 },
-  stretch: { idx: 3, code: '03:±P',  name: 'CALIPER-BEAM',  color: '#ece535', rgb: [0.93, 0.90, 0.21], accent: '#ffffff', accentRgb: [1.00, 1.00, 1.00], recoil: 0.60 },
-  warp:    { idx: 4, code: '04:WRP', name: 'TORSION-COIL',  color: '#b47cff', rgb: [0.71, 0.49, 1.00], accent: '#3ad8e8', accentRgb: [0.23, 0.85, 0.91], recoil: 1.12 },
-  xor:     { idx: 5, code: '05:XOR', name: 'ALU-SCATTER',   color: '#a8ff3e', rgb: [0.66, 1.00, 0.24], accent: '#ff48c4', accentRgb: [1.00, 0.28, 0.77], recoil: 1.35 },
-  nop:     { idx: 6, code: '06:NUL', name: 'EXCISION-RAIL', color: '#e4eeeb', rgb: [0.89, 0.93, 0.92], accent: '#ff5436', accentRgb: [1.00, 0.33, 0.21], recoil: 1.22 },
+  mutate:  { idx: 1, code: '01:MUT', name: 'TRANS-FORK',    twoWord: 'MORPH VOICE',   color: '#3ad8e8', rgb: [0.23, 0.85, 0.91], accent: '#96f7be', accentRgb: [0.59, 0.97, 0.75], recoil: 0.95 },
+  carve:   { idx: 2, code: '02:SUB', name: 'BORE-LANCE',    twoWord: 'CARVE FILTER',  color: '#ff5436', rgb: [1.00, 0.33, 0.21], accent: '#ffba52', accentRgb: [1.00, 0.73, 0.32], recoil: 1.45 },
+  stretch: { idx: 3, code: '03:±P',  name: 'CALIPER-BEAM',  twoWord: 'STRETCH PITCH', color: '#ece535', rgb: [0.93, 0.90, 0.21], accent: '#ffffff', accentRgb: [1.00, 1.00, 1.00], recoil: 0.60 },
+  warp:    { idx: 4, code: '04:WRP', name: 'TORSION-COIL',  twoWord: 'WARP FX',       color: '#b47cff', rgb: [0.71, 0.49, 1.00], accent: '#3ad8e8', accentRgb: [0.23, 0.85, 0.91], recoil: 1.12 },
+  xor:     { idx: 5, code: '05:XOR', name: 'ALU-SCATTER',   twoWord: 'BIT GLITCH',    color: '#a8ff3e', rgb: [0.66, 1.00, 0.24], accent: '#ff48c4', accentRgb: [1.00, 0.28, 0.77], recoil: 1.35 },
+  nop:     { idx: 6, code: '06:NUL', name: 'EXCISION-RAIL', twoWord: 'ERASE NODE',    color: '#e4eeeb', rgb: [0.89, 0.93, 0.92], accent: '#ff5436', accentRgb: [1.00, 0.33, 0.21], recoil: 1.22 },
 };
 
 function clamp(v, lo, hi) {

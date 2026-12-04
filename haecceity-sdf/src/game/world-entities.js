@@ -317,7 +317,7 @@ export class WorldEntityManager {
     rdx *= inv; rdy *= inv; rdz *= inv;
 
     const rox = basis.ro[0], roy = basis.ro[1], roz = basis.ro[2];
-    let bestT = 26.0;
+    let bestT = Infinity;
     let bestEnt = null;
 
     for (let i = 0; i < this.activeEntities.length; i++) {

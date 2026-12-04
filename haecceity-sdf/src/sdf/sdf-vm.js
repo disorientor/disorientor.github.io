@@ -107,12 +107,12 @@ export const OPCODE_META = [
 ];
 
 export const PATCH_TOOLS = [
-  { id: 'mutate',  key: '1', label: 'MUT',  hint: 'TRANS-FORK — LMB: transmute shape & voice | RMB: reverse cycle' },
-  { id: 'carve',   key: '2', label: 'SUB',  hint: 'BORE-LANCE — LMB: carve acoustic aperture | RMB: seal solid' },
-  { id: 'stretch', key: '3', label: '±P',   hint: 'CALIPER-BEAM — HOLD LMB: stretch | HOLD RMB: shrink (Doppler pitch)' },
-  { id: 'warp',    key: '4', label: 'WRP',  hint: 'TORSION-COIL — LMB: wind FM/fold warp | RMB: unwind geometry' },
-  { id: 'xor',     key: '5', label: 'XOR',  hint: 'ALU-SCATTER — LMB: bitcrush XOR glitch | RMB: bit-invert phase' },
-  { id: 'nop',     key: '6', label: 'NULL', hint: 'EXCISION-RAIL — HOLD LMB (1.4s): erode integrity to excise | RMB: repair/restore' },
+  { id: 'mutate',  key: '1', label: 'MUT',  twoWord: 'MORPH VOICE',   hint: 'TRANS-FORK — LMB: transmute shape & voice | RMB: reverse cycle' },
+  { id: 'carve',   key: '2', label: 'SUB',  twoWord: 'CARVE FILTER',  hint: 'BORE-LANCE — LMB: carve aperture / mute | RMB: seal / solo' },
+  { id: 'stretch', key: '3', label: '±P',   twoWord: 'STRETCH PITCH', hint: 'CALIPER-BEAM — HOLD LMB: stretch / raise | HOLD RMB: shrink / lower' },
+  { id: 'warp',    key: '4', label: 'WRP',  twoWord: 'WARP FX',       hint: 'TORSION-COIL — LMB: wind FM/fold/FX | RMB: unwind geometry' },
+  { id: 'xor',     key: '5', label: 'XOR',  twoWord: 'BIT GLITCH',    hint: 'ALU-SCATTER — LMB: bitcrush XOR glitch | RMB: bit-invert phase' },
+  { id: 'nop',     key: '6', label: 'NULL', twoWord: 'ERASE NODE',    hint: 'EXCISION-RAIL — HOLD LMB: excise / mute | RMB: repair/restore' },
 ];
 
 function clamp(v, lo, hi) {
@@ -898,9 +898,9 @@ export function stepFpsPlayer(
 }
 
 /**
- * Raymarch a single ray on CPU using the exact same RPN VM as the GPU (supports dual-sector targeting!).
+ * Raymarch a single ray on CPU using the exact same RPN VM as the GPU (supports dual-sector targeting, unlimited range!).
  */
-export function raycastSDF(tape, ro, rd, maxDist = 24.0, maxSteps = 72, sectorOrigin = null, neighbor = null) {
+export function raycastSDF(tape, ro, rd, maxDist = 180.0, maxSteps = 160, sectorOrigin = null, neighbor = null) {
   let t = 0.02;
   for (let step = 0; step < maxSteps; step++) {
     const px = ro[0] + rd[0] * t;
@@ -909,7 +909,8 @@ export function raycastSDF(tape, ro, rd, maxDist = 24.0, maxSteps = 72, sectorOr
     const hit = neighbor
       ? evaluateWorldSDF(tape, sectorOrigin || [0, 0, 0], neighbor.tape, neighbor.origin, px, py, pz)
       : evaluateSDF(tape, px, py, pz, sectorOrigin);
-    if (hit.d < 0.008) {
+    const eps = 0.008 + t * 0.0004;
+    if (hit.d < eps) {
       return {
         hit: true,
         t,
@@ -919,7 +920,7 @@ export function raycastSDF(tape, ro, rd, maxDist = 24.0, maxSteps = 72, sectorOr
         sector: hit.sector || 0,
       };
     }
-    t += Math.max(0.012, hit.d * 0.92);
+    t += Math.max(0.012 + t * 0.001, hit.d * 0.92);
     if (t > maxDist) break;
   }
   return {
@@ -933,7 +934,7 @@ export function raycastSDF(tape, ro, rd, maxDist = 24.0, maxSteps = 72, sectorOr
 }
 
 /**
- * Cast a ray from cursor NDC coordinates (ndcX in [-1,1], ndcY in [-1,1] bottom-to-top).
+ * Cast a ray from cursor NDC coordinates (ndcX in [-1,1], ndcY in [-1,1] bottom-to-top) with no weapon range cap.
  */
 export function pickSurfaceAtNdc(tape, cam, ndcX, ndcY, aspect, sectorOrigin = null, neighbor = null) {
   const b = computeCameraBasis(cam);
@@ -943,7 +944,7 @@ export function pickSurfaceAtNdc(tape, cam, ndcX, ndcY, aspect, sectorOrigin = n
   let rdy = b.forward[1] * b.fovScale + b.right[1] * uvx + b.up[1] * uvy;
   let rdz = b.forward[2] * b.fovScale + b.right[2] * uvx + b.up[2] * uvy;
   const rl = Math.hypot(rdx, rdy, rdz) || 1;
-  return raycastSDF(tape, b.ro, [rdx / rl, rdy / rl, rdz / rl], 22.0, 68, sectorOrigin, neighbor);
+  return raycastSDF(tape, b.ro, [rdx / rl, rdy / rl, rdz / rl], 180.0, 160, sectorOrigin, neighbor);
 }
 
 // 8 fixed acoustic probe directions (6 axis-biased + 2 diagonal golden-angle vectors)

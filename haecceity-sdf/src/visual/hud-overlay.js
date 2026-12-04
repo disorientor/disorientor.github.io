@@ -41,18 +41,19 @@ export class SdfHudOverlay {
     this.sonarAge = 0;
     this.targetIntegrity = 1.0;
 
-    // Diegetic rhythmic & kinetic indicators (100% geometric, zero text)
+    // Diegetic rhythmic & kinetic indicators + visible 3D sound source tags
     this.beatPhase = 0;
     this.onBeatNow = false;
     this.critFlash = 0;
     this.combo = 0;
     this.dashCharges = 2;
     this.cinemaMode = false;
+    this.soundMarkers = []; // [{ id, label, color, pos, peak, muted, solo, hovered, summary }]
 
     this.weapons = new FpsWeaponSystem();
   }
 
-  setState({ hoverHit, pointerLocked, targetIntegrity, beatPhase, onBeatNow, combo, dashCharges, cinemaMode }) {
+  setState({ hoverHit, pointerLocked, targetIntegrity, beatPhase, onBeatNow, combo, dashCharges, cinemaMode, soundMarkers }) {
     if (hoverHit !== undefined) this.hoverHit = hoverHit;
     if (typeof pointerLocked === 'boolean') this.pointerLocked = pointerLocked;
     if (typeof targetIntegrity === 'number') this.targetIntegrity = targetIntegrity;
@@ -61,6 +62,7 @@ export class SdfHudOverlay {
     if (typeof combo === 'number') this.combo = combo;
     if (typeof dashCharges === 'number') this.dashCharges = dashCharges;
     if (typeof cinemaMode === 'boolean') this.cinemaMode = cinemaMode;
+    if (Array.isArray(soundMarkers)) this.soundMarkers = soundMarkers;
   }
 
   triggerCritFlash() {
@@ -164,6 +166,62 @@ export class SdfHudOverlay {
         ctx.closePath();
         ctx.stroke();
       }
+    }
+
+    // 2c. Visible 3D Sound Source Markers (see where every sound comes from + live VU level + edit state!)
+    if (!this.cinemaMode && this.soundMarkers.length > 0) {
+      ctx.save();
+      ctx.font = '10px "Departure Mono", ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      for (const m of this.soundMarkers) {
+        const p = proj(m.pos);
+        if (!p || p.x < -60 || p.x > vw + 60 || p.y < -40 || p.y > vh + 40) continue;
+        const alpha = m.muted ? 0.36 : (m.hovered ? 1.0 : 0.78);
+        const rad = Math.max(10, Math.min(28, (34 / Math.max(1.2, p.z)) * (1 + (m.peak || 0) * 0.25)));
+        ctx.globalAlpha = alpha;
+
+        // Corner ticks bracketing the 3D sound source beacon
+        ctx.strokeStyle = m.hovered ? '#ffffff' : m.color;
+        ctx.lineWidth = m.hovered ? 1.6 : 1.1;
+        const tk = Math.max(4, rad * 0.35);
+        ctx.beginPath();
+        ctx.moveTo(p.x - rad, p.y - rad + tk); ctx.lineTo(p.x - rad, p.y - rad); ctx.lineTo(p.x - rad + tk, p.y - rad);
+        ctx.moveTo(p.x + rad - tk, p.y - rad); ctx.lineTo(p.x + rad, p.y - rad); ctx.lineTo(p.x + rad, p.y - rad + tk);
+        ctx.moveTo(p.x - rad, p.y + rad - tk); ctx.lineTo(p.x - rad, p.y + rad); ctx.lineTo(p.x - rad + tk, p.y + rad);
+        ctx.moveTo(p.x + rad - tk, p.y + rad); ctx.lineTo(p.x + rad, p.y + rad); ctx.lineTo(p.x + rad, p.y + rad - tk);
+        ctx.stroke();
+
+        // Crisp label above beacon
+        const tag = m.muted ? `${m.label} [M]` : (m.solo ? `${m.label} [S]` : m.label);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+        const tw = ctx.measureText(tag).width + 8;
+        ctx.fillRect(p.x - tw * 0.5, p.y - rad - 15, tw, 12);
+        ctx.fillStyle = m.hovered ? '#ffffff' : m.color;
+        ctx.fillText(tag, p.x, p.y - rad - 4);
+
+        // Live horizontal VU peak meter right below the label
+        const barW = Math.max(26, tw - 4);
+        const bx = p.x - barW * 0.5;
+        const by = p.y + rad + 4;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.68)';
+        ctx.fillRect(bx, by, barW, 3);
+        const fillW = Math.min(1, Math.max(0, m.peak || 0)) * barW;
+        ctx.fillStyle = m.muted ? 'rgba(180,180,180,0.3)' : m.color;
+        ctx.fillRect(bx, by, fillW, 3);
+
+        // Show live parameter summary directly under hovered sound source
+        if (m.hovered && m.summary) {
+          ctx.font = '9px "Departure Mono", ui-monospace, monospace';
+          const sw = ctx.measureText(m.summary).width + 10;
+          ctx.fillStyle = 'rgba(5, 8, 12, 0.85)';
+          ctx.fillRect(p.x - sw * 0.5, by + 6, sw, 13);
+          ctx.fillStyle = '#e4eeeb';
+          ctx.fillText(m.summary, p.x, by + 17);
+          ctx.font = '10px "Departure Mono", ui-monospace, monospace';
+        }
+      }
+      ctx.restore();
     }
 
     // 3. Minimal geometric weapon-colored reticle + beat window + combo pips + dash ticks

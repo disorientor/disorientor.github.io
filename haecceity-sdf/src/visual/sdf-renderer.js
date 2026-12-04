@@ -134,6 +134,8 @@ uniform vec4 u_pathOrb;        // xyz = orb pos, w = mode (0=off, 1=rec, 2=play)
 uniform vec4 u_pathNodes[8];   // xyz = spline node pos, w = active
 uniform vec4 u_totemPosType[4];// xyz = world pos, w = active ? (type+1) : 0
 uniform vec4 u_totemMeta[4];   // x = pitch (0..1), y = beatPhase (0..1)
+uniform vec4 u_soundNodesPos[6];   // xyz = world pos, w = radius (>0 active)
+uniform vec4 u_soundNodesState[6]; // x = peakLevel, y = muted, z = hovered/selected, w = soloed
 
 // Dynamic Colored 3D Point Lights + Audio/Gameplay Atmosphere
 uniform vec4 u_dynLight0;      // xyz = pos, w = intensity (muzzle/impact/slam)
@@ -1197,6 +1199,64 @@ vec3 mapSDF(vec3 worldP) {
     }
   }
 
+  // 11. 6 Visible 3D Sound Source Beacons (KICK, BREAK, IDM, SYNTH, FX, ROOM) — audio-reactive & editable!
+  for (int si = 0; si < 6; si++) {
+    float sr = u_soundNodesPos[si].w;
+    if (sr <= 0.01) continue;
+    vec3 sq = worldP - u_soundNodesPos[si].xyz;
+    float peak = u_soundNodesState[si].x;
+    float scaleP = 1.0 + peak * 0.28;
+    if (length(sq) - (sr * 1.95 * scaleP) >= bestD) continue;
+    vec3 rq = sq;
+    rq.xz = rot2(rq.xz, u_time * (0.85 + float(si) * 0.22 + peak * 1.4));
+    float dS = 100.0;
+    if (si == 0) {
+      // KICK: heavy beveled bass core + thumping shock ring
+      float box = sdRoundBox(rq, vec3(sr * 0.62 * scaleP), 0.06);
+      float ring = sdTorusXZ(rq, vec2(sr * (1.05 + peak * 0.35), 0.055));
+      dS = min(box, ring);
+    } else if (si == 1) {
+      // BREAK: stacked percussive twin torus + central striker column
+      float t1 = sdTorusXZ(rq - vec3(0.0, 0.14, 0.0), vec2(sr * 0.85 * scaleP, 0.06));
+      float t2 = sdTorusXZ(rq + vec3(0.0, 0.14, 0.0), vec2(sr * 0.68, 0.05));
+      float col = sdCylY(rq, sr * 0.24, sr * 0.72);
+      dS = min(col, min(t1, t2));
+    } else if (si == 2) {
+      // IDM: jagged spinning stutter octahedron + tilted ring
+      vec3 iq = rq;
+      iq.xy = rot2(iq.xy, u_time * 2.1);
+      vec3 ap = abs(iq);
+      float oct = (ap.x + ap.y + ap.z - sr * 1.02 * scaleP) * INV_SQRT3;
+      float ring = sdTorusXY(iq, vec2(sr * 1.08, 0.045));
+      dS = min(oct, ring);
+    } else if (si == 3) {
+      // SYNTH: resonant harmonic orb + dual perpendicular orbital halos
+      float orb = length(rq) - sr * 0.56 * scaleP;
+      float r1 = sdTorusXZ(rq, vec2(sr * 1.05, 0.045));
+      vec3 rq2 = rq;
+      rq2.yz = rot2(rq2.yz, 1.15);
+      float r2 = sdTorusXY(rq2, vec2(sr * 0.92, 0.04));
+      dS = min(orb, min(r1, r2));
+    } else if (si == 4) {
+      // FX: twisted prism + pulsing modulation ring
+      vec3 fq = rq;
+      fq.xz = rot2(fq.xz, fq.y * 3.5);
+      float box = sdRoundBox(fq, vec3(sr * 0.42, sr * 0.72 * scaleP, sr * 0.42), 0.05);
+      float halo = sdTorusXY(rq, vec2(sr * 1.02, 0.05));
+      dS = min(box, halo);
+    } else {
+      // ROOM: acoustic dome sphere + wide horizon ring
+      float dome = length(rq) - sr * 0.62 * scaleP;
+      float ring = sdTorusXZ(rq, vec2(sr * 1.18, 0.05));
+      dS = min(dome, ring);
+    }
+    if (dS < bestD) {
+      bestD = dS;
+      bestId = -80 - si;
+      bestMat = 35;
+    }
+  }
+
   return vec3(bestD, float(bestId), float(bestMat));
 }
 
@@ -1313,21 +1373,21 @@ void main() {
   vec3 rd = normalize(u_camFwd * u_fovScale + u_camRight * uv.x + u_camUp * uv.y);
 
   float t = 0.02;
-  float maxT = 36.0;
+  float maxT = 110.0;
   vec3 hit = vec3(100.0, -1.0, 0.0);
   bool didHit = false;
   float stepsNorm = 0.0;
 
-  for (int i = 0; i < 88; i++) {
+  for (int i = 0; i < 104; i++) {
     vec3 p = ro + rd * t;
     vec3 res = mapSDF(p);
-    if (res.x < 0.005) {
+    if (res.x < 0.005 + t * 0.0003) {
       hit = res;
       didHit = true;
-      stepsNorm = float(i) / 88.0;
+      stepsNorm = float(i) / 104.0;
       break;
     }
-    t += max(0.012, res.x * 0.92);
+    t += max(0.012 + t * 0.0012, res.x * 0.92);
     if (t > maxT) break;
   }
 
@@ -1352,8 +1412,8 @@ void main() {
   if (didHit) {
     vec3 p = ro + rd * t;
     vec3 n = calcNormal(p);
-    int inst = int(hit.y + 0.5);
-    int mat = int(hit.z + 0.5);
+    int inst = int(floor(hit.y + 0.5));
+    int mat = int(floor(hit.z + 0.5));
 
     vec3 l1 = normalize(vec3(0.55, 0.90, 0.45));
     vec3 l2 = normalize(vec3(-0.75, 0.35, -0.55));
@@ -1559,6 +1619,25 @@ void main() {
         vec3 lp = p - u_portal.xyz;
         float swirl = sin(atan(lp.y, lp.x) * 5.0 - length(lp.xy) * 10.0 - u_time * 8.0);
         lit = mix(vec3(0.22, 0.92, 1.0), vec3(1.0, 0.26, 0.74), 0.5 + 0.5 * swirl) * (1.25 + u_kickEnv * 0.5);
+      }
+    } else if (mat == 35) {
+      // 6 Visible 3D Sound Source Beacons (color-coded by audio engine, pulsing with live stem peak!)
+      int si = clamp(-80 - inst, 0, 5);
+      float peak = u_soundNodesState[si].x;
+      float muted = u_soundNodesState[si].y;
+      float hov = u_soundNodesState[si].z;
+      float solo = u_soundNodesState[si].w;
+      vec3 sCol = vec3(1.00, 0.33, 0.21); // 0: KICK crimson-orange
+      if (si == 1) sCol = vec3(0.23, 0.85, 0.91);      // 1: BREAK cyan
+      else if (si == 2) sCol = vec3(0.66, 1.00, 0.24); // 2: IDM acid-lime
+      else if (si == 3) sCol = vec3(0.77, 0.49, 1.00); // 3: SYNTH violet
+      else if (si == 4) sCol = vec3(0.93, 0.90, 0.21); // 4: FX solar yellow
+      else if (si == 5) sCol = vec3(0.38, 0.97, 0.78); // 5: ROOM ice mint
+      if (muted > 0.5) sCol *= 0.22;
+      lit = mix(vec3(0.06, 0.08, 0.10), sCol, 0.48 + rim * 0.52) * (0.38 + diff1 * 1.05 + diff2 * 0.35) * ao;
+      lit += sCol * (0.42 + peak * 1.45 + rim * (0.95 + peak * 0.9));
+      if (hov > 0.5 || solo > 0.5) {
+        lit += vec3(1.0, 0.98, 0.88) * (0.35 + rim * 0.95);
       }
     }
 
@@ -1769,6 +1848,8 @@ export class SdfHaecceityRenderer {
     this.pathNodesArr = new Float32Array(32);
     this.totemPosTypeArr = new Float32Array(16);
     this.totemMetaArr = new Float32Array(16);
+    this.soundNodesPosArr = new Float32Array(24);
+    this.soundNodesStateArr = new Float32Array(24);
 
     // Adaptive Dynamic Resolution & Quality Mode ('retro' | 'auto' | 'crisp')
     this.qualityMode = 'auto';
@@ -2060,7 +2141,7 @@ export class SdfHaecceityRenderer {
     if (portalVec) this.portalVec.set(portalVec);
   }
 
-  setDawVisuals(stepRingOrigin, stepRingMeta, stepHeights, pathOrb, pathNodes, totemPosType = null, totemMeta = null) {
+  setDawVisuals(stepRingOrigin, stepRingMeta, stepHeights, pathOrb, pathNodes, totemPosType = null, totemMeta = null, soundNodesPos = null, soundNodesState = null) {
     if (stepRingOrigin) this.stepRingOriginVec.set(stepRingOrigin);
     if (stepRingMeta) this.stepRingMetaVec.set(stepRingMeta);
     if (stepHeights) this.stepHeightsArr.set(stepHeights);
@@ -2068,6 +2149,8 @@ export class SdfHaecceityRenderer {
     if (pathNodes) this.pathNodesArr.set(pathNodes);
     if (totemPosType) this.totemPosTypeArr.set(totemPosType);
     if (totemMeta) this.totemMetaArr.set(totemMeta);
+    if (soundNodesPos) this.soundNodesPosArr.set(soundNodesPos);
+    if (soundNodesState) this.soundNodesStateArr.set(soundNodesState);
   }
 
   setQualityMode(mode) {
@@ -2122,6 +2205,7 @@ export class SdfHaecceityRenderer {
   updateHaecceityTelemetry(t) {
     this.state.kickEnv = t.kickEnv ?? 0;
     this.state.peakKick = t.peakKick ?? 0;
+    this.state.peakDrum = t.peakDrum ?? 0;
     this.state.peakIdm = t.peakIdm ?? 0;
     this.state.peakUnstable = t.peakUnstable ?? 0;
     this.state.peakMumble = 0;
@@ -2426,6 +2510,10 @@ export class SdfHaecceityRenderer {
     if (tmPosLoc) gl.uniform4fv(tmPosLoc, this.totemPosTypeArr);
     const tmMetaLoc = this.uLoc(this.sdfProg, 'u_totemMeta');
     if (tmMetaLoc) gl.uniform4fv(tmMetaLoc, this.totemMetaArr);
+    const snPosLoc = this.uLoc(this.sdfProg, 'u_soundNodesPos');
+    if (snPosLoc) gl.uniform4fv(snPosLoc, this.soundNodesPosArr);
+    const snStateLoc = this.uLoc(this.sdfProg, 'u_soundNodesState');
+    if (snStateLoc) gl.uniform4fv(snStateLoc, this.soundNodesStateArr);
 
     // Bind Dynamic Colored Point Lights & Atmosphere uniforms
     this.setUniform(this.sdfProg, 'u_dynLight0', [l0Pos[0], l0Pos[1], l0Pos[2], l0Int]);
