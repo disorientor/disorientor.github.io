@@ -167,22 +167,31 @@
       transform: translateY(0);
     }
 
-    .intro-skip-hint {
+    .intro-enter-hint {
       position: fixed;
+      top: 50%;
       left: 50%;
-      bottom: 1.5rem;
-      transform: translateX(-50%);
+      transform: translate(-50%, -50%);
       z-index: 35;
-      font-size: 0.68rem;
-      letter-spacing: 0.18em;
-      color: rgba(230, 230, 230, 0.58);
+      font-size: 0.8rem;
+      letter-spacing: 0.22em;
+      color: rgba(230, 230, 230, 0.78);
+      text-shadow: 0 0 12px rgba(77, 242, 255, 0.35);
       text-transform: uppercase;
       pointer-events: none;
+      white-space: nowrap;
       transition: opacity 0.25s ease;
+      animation: enterPulse 2.4s ease-in-out infinite;
     }
 
-    .intro-skip-hint.is-hidden {
+    @keyframes enterPulse {
+      0%, 100% { opacity: 0.52; }
+      50% { opacity: 0.95; }
+    }
+
+    .intro-enter-hint.is-hidden {
       opacity: 0;
+      animation: none;
     }
 
     .menu-item {
@@ -393,6 +402,9 @@
               <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="bandcamp" data-action="bandcamp">
                 <span class="text-neutral-600 mr-2">[02.2]</span><span class="item-text">bandcamp</span>
               </a>
+              <a href="demo-incl-keygen/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="Demo.Incl.Keygen.scr" data-action="demo-incl-keygen">
+                <span class="text-neutral-600 mr-2">[02.3]</span><span class="item-text">Demo.Incl.Keygen.scr</span>
+              </a>
             </div>
           </div>
           <div class="menu-group" data-group="relays">
@@ -419,7 +431,7 @@
     </main>
   </div>
 
-  <div id="intro-skip-hint" class="intro-skip-hint" aria-hidden="true">click or press any key to skip</div>
+  <div id="intro-enter-hint" class="intro-enter-hint" aria-hidden="true">click/tap to enter</div>
 
   <!-- Vertex Quad -->
   <script id="vertex-quad" type="x-shader/x-vertex">
@@ -1170,25 +1182,27 @@
     const VHOLD_CURVATURE = 0.53;
     const VHOLD_ANIMATION_SPEED = 3.00;
 
-    // Intro timeline (~1.0s V-Hold + ~0.45s title reveal = ~1.45s total, click/keypress skips immediately):
-    const INTRO_RISE_RATE = 4.2;
-    const COLLAPSE_START = 0.25;
-    const COLLAPSE_DURATION = 0.15;
+    // Intro timeline (seconds, all linear):
+    //   master intensity climbs 0 -> 3 at 3/sec
+    //   at 0.5s beam collapse rises 0 -> 0.5 over 0.2s
+    //   once collapse is up (0.7s), the blue beam line holds for 1.0s
+    //   then intensity falls from where it is to 0 over 0.5s
+    const INTRO_RISE_RATE = 3.0;          // 0 -> 3 over 1s
+    const COLLAPSE_START = 0.5;
+    const COLLAPSE_DURATION = 0.2;
     const COLLAPSE_TARGET = 0.5;
     const HOLD_START = COLLAPSE_START + COLLAPSE_DURATION;
-    const HOLD_DURATION = 0.30;
+    const HOLD_DURATION = 1.0;
     const FALL_START = HOLD_START + HOLD_DURATION;
-    const FALL_DURATION = 0.30;
+    const FALL_DURATION = 0.5;
     const FALL_FROM = INTRO_RISE_RATE * HOLD_START;
     const INTRO_END = FALL_START + FALL_DURATION;
 
-    let introStarted = true;          // auto-plays immediately on load (no blank wait screen)
-    let introStartMs = null;          // wall-clock start so slow GPUs never stretch intro past ~1.4s
+    let introStarted = false;         // page holds at the intro start settings until the first click/tap
     let introTime = 0.0;
     let vholdIntensity = 0.0;
     let beamCollapse = 0.0;
     let vholdLocked = false;
-    let introFullyDone = false;
 
     function introIntensity(t) {
       if (t < HOLD_START) return INTRO_RISE_RATE * t;
@@ -1214,13 +1228,12 @@
     let uiLayer, uiGhost;
 
     // Title fade-in after the intro: mosh shader intensity ramps down while the title fades up
-    const TITLE_FADE_DURATION = 0.45;
+    const TITLE_FADE_DURATION = 1.2;
     const TITLE_MOSH_START = 1.5;     // starting u_intensity, ramps linearly to 0
     const TITLE_MOSH_BLOCK = 12.0;
-    const TITLE_DOM_HANDOFF = 0.70;   // last 30% crossfades from the WebGL copy to the real text
-    const TITLE_NOISE_DELAY = 0.15;   // white noise fires this long after the fade starts
+    const TITLE_DOM_HANDOFF = 0.75;   // last 25% crossfades from the WebGL copy to the real text
+    const TITLE_NOISE_DELAY = 0.5;    // white noise fires this long after the fade starts
     let matTitleMosh, titleTexture = null;
-    let titleFadeStartMs = null;
     let titleFadeTime = -1;           // < 0 = not running
 
     function initWebGL() {
@@ -1493,56 +1506,15 @@
       titleTexture.magFilter = THREE.LinearFilter;
     }
 
-    function revealInteractiveUi() {
-      introFullyDone = true;
-      const menu = document.querySelector('#ui-layer .menu-container');
-      const skipHint = document.getElementById('intro-skip-hint');
-      if (menu) {
-        menu.classList.remove('intro-hidden');
-        menu.classList.add('open');
-        menu.style.opacity = '';
-      }
-      if (skipHint) {
-        skipHint.classList.add('is-hidden');
-      }
-    }
-
-    function skipIntro() {
-      if (introFullyDone) return;
-      vholdLocked = true;
-      introTime = INTRO_END;
-      vholdIntensity = 0.0;
-      beamCollapse = 0.0;
-      titleFadeTime = -1;
-      if (matVHoldRoll) {
-        matVHoldRoll.uniforms.u_vbi_visible.value = 0.0;
-        matVHoldRoll.uniforms.u_intensity.value = 0.0;
-        matVHoldRoll.uniforms.u_beam_collapse.value = 0.0;
-      }
-      if (matTitleMosh) {
-        matTitleMosh.uniforms.u_opacity.value = 0.0;
-      }
-      if (titleTexture) {
-        titleTexture.dispose();
-        titleTexture = null;
-      }
-      if (emblemGroup) emblemGroup.visible = true;
-      endPageRoll();
-      revealInteractiveUi();
-    }
-
     function startTitleFade() {
       buildTitleTexture();
-      titleFadeStartMs = performance.now();
       titleFadeTime = 0;
       soundEngine.playNoiseSwell(TITLE_FADE_DURATION, TITLE_NOISE_DELAY);
     }
 
     function updateTitleFade(delta) {
       if (titleFadeTime < 0) return;
-      titleFadeTime = titleFadeStartMs !== null
-        ? (performance.now() - titleFadeStartMs) / 1000
-        : (titleFadeTime + Math.min(delta, 0.1));
+      titleFadeTime += Math.min(delta, 0.05);
       const p = Math.min(1.0, titleFadeTime / TITLE_FADE_DURATION);
       const menu = document.querySelector('#ui-layer .menu-container');
       const handoff = Math.max(0.0, (p - TITLE_DOM_HANDOFF) / (1.0 - TITLE_DOM_HANDOFF));
@@ -1559,7 +1531,9 @@
 
       if (p >= 1.0) {
         titleFadeTime = -1;
-        revealInteractiveUi();
+        menu.classList.remove('intro-hidden');
+        menu.classList.add('open');
+        menu.style.opacity = '';
         if (titleTexture) {
           titleTexture.dispose();
           titleTexture = null;
@@ -1598,11 +1572,10 @@
         emblemGroup.position.y = -(mouse.y - 0.5) * 0.4;
       }
 
-      // 2. V-Hold intro timeline (wall-clock anchored so slow GPUs never stretch the ~1.4s intro)
+      // 2. V-Hold intro timeline (delta clamped so a slow first frame can't skip it)
       const vholdTime = time * VHOLD_ANIMATION_SPEED;
       if (!vholdLocked && introStarted) {
-        if (introStartMs === null) introStartMs = performance.now();
-        introTime = (performance.now() - introStartMs) / 1000;
+        introTime += Math.min(delta, 0.05);
         vholdIntensity = introIntensity(introTime);
         beamCollapse = introCollapse(introTime);
 
@@ -1778,15 +1751,16 @@
 
       soundEngine.autoStart();
 
-      // Click, tap, or any keypress immediately skips the ~1.4s intro straight to the menu & emblem
-      const onSkipGesture = (e) => {
-        if (introFullyDone) return;
+      // Hold at the intro start settings until the first click/tap anywhere
+      const enterHint = document.getElementById('intro-enter-hint');
+      const onEnterGesture = (e) => {
+        if (introStarted) return;
         if (e.target && e.target.closest && e.target.closest('#sound-toggle, .vol-panel')) return;
-        skipIntro();
-        soundEngine.playRelayClick(true);
+        introStarted = true;
+        if (enterHint) enterHint.classList.add('is-hidden');
+        window.removeEventListener('pointerdown', onEnterGesture);
       };
-      window.addEventListener('pointerdown', onSkipGesture);
-      window.addEventListener('keydown', onSkipGesture);
+      window.addEventListener('pointerdown', onEnterGesture);
 
       soundBtn.style.borderColor = "var(--phosphor-cyan)";
       soundBtn.style.color = "#ffffff";
