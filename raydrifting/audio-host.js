@@ -108,7 +108,7 @@
       this.recR = [];
       this.recNode = null;
       this.microSparks = [];
-      this._activeNoise = 0;
+      this._noiseSlots = [];
     }
 
     _safeTime(at) {
@@ -129,12 +129,25 @@
       return Math.max(0.0001, Math.min(0.95, g));
     }
 
-    _claimNoiseVoice(durSec) {
-      // Hard polyphony cap on noise sources: physically prevents white-noise overload bursts!
-      if (this._activeNoise >= 6) return false;
-      this._activeNoise++;
-      const ms = Math.min(1200, Math.max(30, (durSec + 0.05) * 1000));
-      setTimeout(() => { this._activeNoise = Math.max(0, this._activeNoise - 1); }, ms);
+    _claimNoiseVoice(durSec, at) {
+      // Track scheduled [start, end] intervals on AudioContext time (no setTimeout!).
+      // Prevents both background-tab timer starvation and false drops during lookahead pre-scheduling.
+      const now = this.ctx ? this.ctx.currentTime : 0;
+      const t0 = Number.isFinite(at) ? Math.max(now, at) : now;
+      const t1 = t0 + Math.min(1.2, Math.max(0.03, durSec + 0.03));
+
+      let write = 0;
+      let overlapping = 0;
+      for (let i = 0; i < this._noiseSlots.length; i++) {
+        const slot = this._noiseSlots[i];
+        if (slot[1] <= now) continue;
+        this._noiseSlots[write++] = slot;
+        if (slot[0] < t1 && slot[1] > t0) overlapping++;
+      }
+      this._noiseSlots.length = write;
+
+      if (overlapping >= 6) return false;
+      this._noiseSlots.push([t0, t1]);
       return true;
     }
 
@@ -407,7 +420,7 @@
       }
     }
     setTrackSolo(trackId, solo) { if (this.tracks[trackId]) this.tracks[trackId].solo = Boolean(solo); }
-    stopAll() { this.fadeOutPad(0.3); }
+    stopAll() { this._noiseSlots = []; this.fadeOutPad(0.3); }
 
     // =========================================================================
     // 1. MULTI-INSTRUMENT MELODIC ENGINE
@@ -506,7 +519,7 @@
         osc.start(t0); vib.start(t0);
         osc.stop(stopAt); vib.stop(stopAt);
 
-        if (this.noiseBuf && this._claimNoiseVoice(safeDur + m.rel * 0.5)) {
+        if (this.noiseBuf && this._claimNoiseVoice(safeDur + m.rel * 0.5, t0)) {
           const n = ctx.createBufferSource();
           n.buffer = this.noiseBuf;
           const bp = ctx.createBiquadFilter();
@@ -795,8 +808,8 @@
       osc.connect(og); og.connect(p);
       osc.start(at); osc.stop(at + 0.06);
 
-      if (this.noiseBuf && this._claimNoiseVoice(dur)) {
-        const t0 = this._safeTime(at);
+      const t0 = this._safeTime(at);
+      if (this.noiseBuf && this._claimNoiseVoice(dur, t0)) {
         const n = ctx.createBufferSource();
         n.buffer = this.noiseBuf;
         const bp = ctx.createBiquadFilter();
@@ -816,9 +829,9 @@
     analogHat(at, vel = 0.45, open = false, pan = 0.18) {
       if (!this.ctx || !this.noiseBuf || !this.isAudible(2)) return;
       const dur = open ? 0.16 : 0.032;
-      if (!this._claimNoiseVoice(dur)) return;
-      const ctx = this.ctx;
       const t0 = this._safeTime(at);
+      if (!this._claimNoiseVoice(dur, t0)) return;
+      const ctx = this.ctx;
       const v = vel * this.tracks[2].gain;
       const n = ctx.createBufferSource();
       n.buffer = this.noiseBuf;
@@ -859,9 +872,9 @@
     chokeCut(at, vel = 0.58, pan = 0, freq = 2600, dur = 0.018) {
       if (!this.ctx || !this.noiseBuf || !this.isAudible(2)) return;
       const safeD = Math.max(0.008, Math.min(0.08, dur));
-      if (!this._claimNoiseVoice(safeD)) return;
-      const ctx = this.ctx;
       const t0 = this._safeTime(at);
+      if (!this._claimNoiseVoice(safeD, t0)) return;
+      const ctx = this.ctx;
       const v = vel * this.tracks[2].gain;
       const n = ctx.createBufferSource();
       n.buffer = this.noiseBuf;
@@ -949,9 +962,9 @@
     brushScrape(at, vel = 0.48, pan = 0) {
       if (!this.ctx || !this.noiseBuf || !this.isAudible(2)) return;
       const dur = 0.042;
-      if (!this._claimNoiseVoice(dur)) return;
-      const ctx = this.ctx;
       const t0 = this._safeTime(at);
+      if (!this._claimNoiseVoice(dur, t0)) return;
+      const ctx = this.ctx;
       const v = vel * this.tracks[2].gain;
       const n = ctx.createBufferSource();
       n.buffer = this.noiseBuf;
@@ -1031,9 +1044,9 @@
     dustBurst(at, pan = 0, vel = 0.28, cutoff = 3200) {
       if (!this.ctx || !this.noiseBuf || !this.isAudible(5)) return;
       const dur = 0.007 + Math.random() * 0.014;
-      if (!this._claimNoiseVoice(dur)) return;
-      const ctx = this.ctx;
       const t0 = this._safeTime(at);
+      if (!this._claimNoiseVoice(dur, t0)) return;
+      const ctx = this.ctx;
       const v = vel * this.tracks[5].gain;
       const src = ctx.createBufferSource();
       src.buffer = this.noiseBuf;

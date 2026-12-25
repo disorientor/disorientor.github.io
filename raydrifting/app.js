@@ -84,13 +84,10 @@
     }
   });
 
-  // Resync audio clock cleanly when returning from a background tab (prevents backlog bursts!)
+  // Keep audio clock rock-solid across background/foreground tab switches
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && composer.playing) {
-      composer.resyncClock();
-      if (host.ctx && host.ctx.state === 'suspended') {
-        host.ctx.resume().catch(() => {});
-      }
+    if (composer.playing) {
+      composer.handleVisibilityChange(document.hidden);
     }
   });
 

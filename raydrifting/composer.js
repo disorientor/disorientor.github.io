@@ -203,7 +203,9 @@
 
       this.activeGrid = null;
       this.timer = null;
+      this.worker = null;
       this.lookahead = 0.16;
+      this.bgLookahead = 1.4;
 
       this.onStateChange = null;
       this.onEvent = null;
@@ -391,15 +393,54 @@
       this.midiStartT = now;
       this.midiLog = { reichA: [], reichB: [], perc: [], sub: [] };
       this.updatePadForChord();
-      this.timer = setInterval(() => this.scheduler(), 35);
+      this._startClock();
       this.emitState();
+    }
+
+    _startClock() {
+      this._stopClock();
+      // Dedicated Web Worker timer resists background-tab setInterval throttling (1 Hz clamp).
+      try {
+        if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
+          const src = 'let t=null;self.onmessage=e=>{if(e.data==="start"){if(!t)t=setInterval(()=>self.postMessage(0),35);}else if(e.data==="stop"){clearInterval(t);t=null;}};';
+          const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+          const w = new Worker(url);
+          URL.revokeObjectURL(url);
+          w.onmessage = () => this.scheduler();
+          w.onerror = () => {
+            try { w.terminate(); } catch {}
+            if (this.worker === w) this.worker = null;
+            if (this.playing && !this.timer) {
+              this.timer = setInterval(() => this.scheduler(), 35);
+            }
+          };
+          w.postMessage('start');
+          this.worker = w;
+        }
+      } catch {
+        this.worker = null;
+      }
+      // Keep a backup main-thread interval (35ms if no worker, 350ms if worker active) so
+      // even aggressive power-saving browsers (e.g. Safari App Nap) keep the background buffer full.
+      this.timer = setInterval(() => this.scheduler(), this.worker ? 350 : 35);
+    }
+
+    _stopClock() {
+      if (this.worker) {
+        try { this.worker.postMessage('stop'); } catch {}
+        try { this.worker.terminate(); } catch {}
+        this.worker = null;
+      }
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
     }
 
     stop() {
       if (!this.playing) return;
       this.playing = false;
-      clearInterval(this.timer);
-      this.timer = null;
+      this._stopClock();
       this.host.stopAll();
       this.emitState();
     }
@@ -409,6 +450,26 @@
       const now = this.host.ctx.currentTime;
       this.nextStepA = now + 0.06;
       this.nextStepB = now + 0.06;
+    }
+
+    handleVisibilityChange(hidden) {
+      if (!this.playing || !this.host.ctx) return;
+      if (this.host.ctx.state === 'suspended') {
+        this.host.ctx.resume().catch(() => {});
+      }
+      if (hidden) {
+        // Pre-fill the extended background lookahead immediately before the tab backgrounds.
+        this.scheduler();
+      } else {
+        // Only resync on return if the clock actually fell behind or drifted far ahead;
+        // otherwise let already-scheduled steps play seamlessly with zero double-triggers.
+        const now = this.host.ctx.currentTime;
+        if (!Number.isFinite(this.nextStepA) || this.nextStepA < now - 0.25 || this.nextStepA > now + 3.0) {
+          this.resyncClock();
+        } else {
+          this.scheduler();
+        }
+      }
     }
 
     // Gentle harmonic shimmer chime locked to the current chord (for interactive object clicks!)
@@ -427,20 +488,22 @@
       }
       const now = this.host.ctx.currentTime;
       const baseStep = 60 / Math.max(55, this.bpm) / 4;
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      const activeLookahead = isHidden ? this.bgLookahead : this.lookahead;
+      const maxSteps = isHidden ? 32 : 8;
+      const stallLimit = isHidden ? 2.5 : 0.40;
 
-      // CRITICAL: Guard against background-tab timer throttling or CPU stalls!
-      // Without this, returning from a stall floods hundreds of queued noise/perc bursts
-      // simultaneously (causing a white-noise burst & audio overload).
-      if (this.nextStepA < now - 0.28 || !Number.isFinite(this.nextStepA)) {
+      // Guard against extreme CPU stalls/sleep while tolerating normal background timer jitter!
+      if (this.nextStepA < now - stallLimit || !Number.isFinite(this.nextStepA)) {
         this.nextStepA = now + 0.05;
       }
-      if (this.nextStepB < now - 0.28 || !Number.isFinite(this.nextStepB)) {
+      if (this.nextStepB < now - stallLimit || !Number.isFinite(this.nextStepB)) {
         this.nextStepB = now + 0.05;
       }
 
       try {
         let guardA = 0;
-        while (this.nextStepA < now + this.lookahead && guardA++ < 6) {
+        while (this.nextStepA < now + activeLookahead && guardA++ < maxSteps) {
           let durA = baseStep;
           if (this.elasticWarp > 0.01) {
             const wv = 0.14 * Math.sin(this.globalStep * 0.38);
@@ -453,7 +516,7 @@
         }
 
         let guardB = 0;
-        while (this.nextStepB < now + this.lookahead && guardB++ < 6) {
+        while (this.nextStepB < now + activeLookahead && guardB++ < maxSteps) {
           const slipRatio = 1 + this.phaseSlip * 0.014;
           const durB = (baseStep * 2) / slipRatio;
           this.scheduleVoiceB(this.nextStepB, durB);
