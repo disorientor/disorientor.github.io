@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>disorientor environments</title>
-  <meta name="description" content="Experimental audiovisual environments, WebGL2 raymarched instruments, and procedural sound engines by disorientor — including haecceity // sdf and haecceity DAW.">
+  <meta name="description" content="Experimental audiovisual environments, WebGL2 raymarched instruments, and procedural sound engines by disorientor — including haecceity // sdf, haecceity DAW, and Raydrifting.">
   <meta name="theme-color" content="#000000">
   <link rel="canonical" href="https://disorientor.dev/">
 
@@ -18,7 +18,7 @@
   <meta property="og:site_name" content="disorientor environments">
   <meta property="og:url" content="https://disorientor.dev/">
   <meta property="og:title" content="disorientor environments">
-  <meta property="og:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW) and haecceity DAW.">
+  <meta property="og:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW), haecceity DAW, and Raydrifting.">
   <meta property="og:image" content="https://disorientor.dev/og-image.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
@@ -30,7 +30,7 @@
   <meta name="twitter:site" content="@disorientor">
   <meta name="twitter:creator" content="@disorientor">
   <meta name="twitter:title" content="disorientor environments">
-  <meta name="twitter:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW) and haecceity DAW.">
+  <meta name="twitter:description" content="Experimental audiovisual environments & browser sound engines: haecceity // sdf (3D raymarched spatial DAW), haecceity DAW, and Raydrifting.">
   <meta name="twitter:image" content="https://disorientor.dev/og-image.png">
 
   <!-- Tailwind CSS CDN -->
@@ -115,6 +115,12 @@
       pointer-events: auto;
     }
 
+    /* Keep menu top-anchored so expanding nested trees never shifts items under the cursor */
+    .menu-main {
+      margin-top: clamp(1.5rem, 12vh, 7.5rem);
+      margin-bottom: auto;
+    }
+
     .menu-trigger {
       position: relative;
       display: inline-flex;
@@ -156,7 +162,7 @@
     .menu-container:hover .dropdown-menu,
     .menu-container:focus-within .dropdown-menu,
     .menu-container.open .dropdown-menu {
-      max-height: 420px;
+      max-height: 780px;
       opacity: 1;
       transform: translateY(0);
     }
@@ -177,42 +183,6 @@
 
     .intro-skip-hint.is-hidden {
       opacity: 0;
-    }
-
-    .social-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem 1.15rem;
-      transition: opacity 0.35s ease;
-    }
-
-    .social-bar.intro-hidden {
-      visibility: hidden;
-      opacity: 0;
-      pointer-events: none;
-    }
-
-    .social-link {
-      font-size: 0.7rem;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-      color: rgba(230, 230, 230, 0.62);
-      text-decoration: none;
-      border-bottom: 1px solid transparent;
-      padding-bottom: 2px;
-      transition: color 0.2s ease, border-color 0.2s ease, text-shadow 0.2s ease;
-    }
-
-    .social-link:hover {
-      color: var(--phosphor-cyan);
-      border-bottom-color: var(--phosphor-cyan);
-      text-shadow: 0 0 10px rgba(77, 242, 255, 0.65);
-    }
-
-    .social-sep {
-      color: rgba(255, 255, 255, 0.2);
-      font-size: 0.65rem;
     }
 
     .menu-item {
@@ -236,7 +206,7 @@
       text-shadow: 0 0 10px rgba(77, 242, 255, 0.6);
     }
 
-    /* Engine / Haecceity: an indented sub menu tree that opens on hover, focus or tap */
+    /* Nested menu tree that opens on hover, focus or tap */
     .submenu {
       max-height: 0;
       opacity: 0;
@@ -244,10 +214,10 @@
       transition: max-height 0.35s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;
     }
 
-    .menu-group:hover .submenu,
-    .menu-group:focus-within .submenu,
-    .menu-group.open .submenu {
-      max-height: 240px;
+    .menu-group:hover > .submenu,
+    .menu-group:focus-within > .submenu,
+    .menu-group.open > .submenu {
+      max-height: 520px;
       opacity: 1;
     }
 
@@ -389,7 +359,7 @@
     </header>
 
     <!-- CENTER / MENU -->
-    <main class="my-auto pointer-active">
+    <main class="menu-main pointer-active">
       <div class="menu-container inline-block intro-hidden">
         <h1 id="brand-title" class="menu-trigger text-lg sm:text-xl md:text-2xl font-light tracking-widest uppercase cursor-pointer" tabindex="0">
           <span id="brand-title-text">disorientor environments</span><span class="menu-cue" aria-hidden="true">▼</span>
@@ -409,23 +379,41 @@
               </a>
             </div>
           </div>
-          <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="output" data-hover-label="bandcamp" data-action="output">
-            <span class="text-neutral-600 mr-2">[02]</span><span class="item-text">output</span>
-          </a>
+          <div class="menu-group open" data-group="output">
+            <div class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="output" data-action="output" tabindex="0" role="button" aria-expanded="true">
+              <span class="text-neutral-600 mr-2">[02]</span><span class="item-text">output</span>
+            </div>
+            <div class="submenu flex flex-col gap-1.5 ml-6 pt-1.5">
+              <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="bandcamp" data-action="bandcamp">
+                <span class="text-neutral-600 mr-2">[02.1]</span><span class="item-text">bandcamp</span>
+              </a>
+              <a href="raydrifting/index.html" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="Raydrifting" data-action="raydrifting">
+                <span class="text-neutral-600 mr-2">[02.2]</span><span class="item-text">Raydrifting</span>
+              </a>
+              <div class="menu-group" data-group="socials">
+                <div class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="socials" data-action="socials" tabindex="0" role="button" aria-expanded="false">
+                  <span class="text-neutral-600 mr-2">[02.3]</span><span class="item-text">socials</span>
+                </div>
+                <div class="submenu flex flex-col gap-1.5 ml-6 pt-1.5">
+                  <a href="https://www.youtube.com/@disorientor_environments" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="youtube" data-action="youtube">
+                    <span class="text-neutral-600 mr-2">[02.3.1]</span><span class="item-text">youtube</span>
+                  </a>
+                  <a href="https://x.com/disorientor" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="x" data-action="x">
+                    <span class="text-neutral-600 mr-2">[02.3.2]</span><span class="item-text">x</span>
+                  </a>
+                  <a href="https://www.tiktok.com/@disorientor" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="tiktok" data-action="tiktok">
+                    <span class="text-neutral-600 mr-2">[02.3.3]</span><span class="item-text">tiktok</span>
+                  </a>
+                  <a href="https://www.instagram.com/disorientor" target="_blank" rel="noopener noreferrer" class="menu-item text-xs sm:text-sm tracking-wider uppercase text-neutral-400" data-label="instagram" data-action="instagram">
+                    <span class="text-neutral-600 mr-2">[02.3.4]</span><span class="item-text">instagram</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </main>
-
-    <!-- BOTTOM SOCIAL BAR -->
-    <footer class="social-bar pointer-active intro-hidden" id="social-bar" aria-label="Social links">
-      <a href="https://x.com/disorientor" target="_blank" rel="noopener noreferrer" class="social-link">X / @disorientor</a>
-      <span class="social-sep" aria-hidden="true">·</span>
-      <a href="https://www.tiktok.com/@disorientor" target="_blank" rel="noopener noreferrer" class="social-link">TikTok</a>
-      <span class="social-sep" aria-hidden="true">·</span>
-      <a href="https://www.youtube.com/@disorientor_environments" target="_blank" rel="noopener noreferrer" class="social-link">YouTube</a>
-      <span class="social-sep" aria-hidden="true">·</span>
-      <a href="https://disorientor.bandcamp.com" target="_blank" rel="noopener noreferrer" class="social-link">Bandcamp</a>
-    </footer>
   </div>
 
   <div id="intro-skip-hint" class="intro-skip-hint" aria-hidden="true">click or press any key to skip</div>
@@ -1505,15 +1493,11 @@
     function revealInteractiveUi() {
       introFullyDone = true;
       const menu = document.querySelector('#ui-layer .menu-container');
-      const socialBar = document.getElementById('social-bar');
       const skipHint = document.getElementById('intro-skip-hint');
       if (menu) {
         menu.classList.remove('intro-hidden');
         menu.classList.add('open');
         menu.style.opacity = '';
-      }
-      if (socialBar) {
-        socialBar.classList.remove('intro-hidden');
       }
       if (skipHint) {
         skipHint.classList.add('is-hidden');
@@ -1801,9 +1785,6 @@
       window.addEventListener('pointerdown', onSkipGesture);
       window.addEventListener('keydown', onSkipGesture);
 
-      document.querySelectorAll('#social-bar .social-link').forEach((link) => {
-        link.addEventListener('mouseenter', () => soundEngine.playRelayClick(false, 0.4));
-      });
       soundBtn.style.borderColor = "var(--phosphor-cyan)";
       soundBtn.style.color = "#ffffff";
 
@@ -1878,35 +1859,36 @@
         });
       });
 
-      // Engine / Haecceity tree: keep parent showing "haecceity" while browsing DAW / SDF, and allow tap/keyboard toggle
-      const engineGroup = document.querySelector('#ui-layer .menu-group[data-group="engine"]');
-      const engineTrigger = engineGroup && engineGroup.querySelector('.menu-item[data-action="engine"]');
-      if (engineGroup && engineTrigger) {
-        const engineSpan = engineTrigger.querySelector('.item-text');
-        const baseLabel = engineTrigger.getAttribute('data-label');
-        const hoverLabel = engineTrigger.getAttribute('data-hover-label') || baseLabel;
-        const syncEngineLabel = (active) => {
-          scrambleTo(engineTrigger, engineSpan, active ? hoverLabel : baseLabel);
+      // Menu tree groups: keep parent hover label while browsing children, and allow tap/keyboard toggle
+      document.querySelectorAll('#ui-layer .menu-group').forEach((group) => {
+        const trigger = group.querySelector(':scope > .menu-item[role="button"]');
+        if (!trigger) return;
+        const span = trigger.querySelector('.item-text');
+        const baseLabel = trigger.getAttribute('data-label');
+        const hoverLabel = trigger.getAttribute('data-hover-label') || baseLabel;
+        const syncLabel = (active) => {
+          if (hoverLabel === baseLabel) return;
+          scrambleTo(trigger, span, active ? hoverLabel : baseLabel);
         };
-        engineGroup.addEventListener('mouseenter', () => syncEngineLabel(true));
-        engineGroup.addEventListener('mouseleave', () => {
-          if (!engineGroup.classList.contains('open')) syncEngineLabel(false);
+        group.addEventListener('mouseenter', () => syncLabel(true));
+        group.addEventListener('mouseleave', () => {
+          if (!group.classList.contains('open')) syncLabel(false);
         });
-        engineGroup.addEventListener('focusout', (e) => {
-          if (!engineGroup.contains(e.relatedTarget) && !engineGroup.classList.contains('open')) {
-            syncEngineLabel(false);
+        group.addEventListener('focusout', (e) => {
+          if (!group.contains(e.relatedTarget) && !group.classList.contains('open')) {
+            syncLabel(false);
           }
         });
-        const toggleEngine = () => {
-          const open = engineGroup.classList.toggle('open');
-          engineTrigger.setAttribute('aria-expanded', open);
-          syncEngineLabel(open || engineGroup.matches(':hover'));
+        const toggleGroup = () => {
+          const open = group.classList.toggle('open');
+          trigger.setAttribute('aria-expanded', open);
+          syncLabel(open || group.matches(':hover'));
         };
-        engineTrigger.addEventListener('click', toggleEngine);
-        engineTrigger.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleEngine(); }
+        trigger.addEventListener('click', toggleGroup);
+        trigger.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleGroup(); }
         });
-      }
+      });
 
       // Any link that leaves this tab ends the homepage sound straight away, not when the next page finishes loading.
       document.addEventListener('click', (e) => {
