@@ -234,27 +234,32 @@
     }
 
     _nextRelatedKey(targetMinor) {
-      // Smooth voice-led key relation: 50% stay in current key, 50% move by relative major/minor or fifth/fourth
-      if (Math.random() < 0.50) {
+      // Smooth voice-led key relation:
+      // - Mode change (maj <-> min): always move to the relative major/minor (100% shared notes, zero clash!)
+      // - Same mode: 55% stay in key, 45% move by a 4th or 5th (6/7 shared notes)
+      if (targetMinor !== this.key.minor) {
+        const shift = targetMinor ? 9 : 3;
+        return { pc: this.H.mod12(this.key.pc + shift), minor: targetMinor };
+      }
+      if (Math.random() < 0.55) {
         return { pc: this.key.pc, minor: targetMinor };
       }
-      const moves = targetMinor === this.key.minor ? [5, 7] : (targetMinor ? [9, 0] : [3, 0]);
-      const shift = moves[Math.floor(Math.random() * moves.length)];
+      const shift = Math.random() < 0.5 ? 5 : 7;
       return { pc: this.H.mod12(this.key.pc + shift), minor: targetMinor };
     }
 
-    beginSongTransition(targetWorldId = null) {
+    beginSongTransition(targetWorldId = null, at = null) {
       if (this.inTransition) return;
       const nextId = targetWorldId || this._nextWanderingWorld();
       this.pendingWorldId = nextId;
       this.inTransition = true;
       this.isolationMode = false;
-      // 2-bar smooth velvet exhale (~3.8-6.5s depending on BPM)
+      // Full velvet exhale (>= 3.8s, at least 2 bars) so old reverb/sub tails dissolve cleanly
       const secPerBar = (60 / Math.max(60, this.bpm)) * 4;
-      this.transitionBarsLeft = secPerBar < 2.4 ? 2 : 1;
-      const exhaleSec = Math.max(2.4, this.transitionBarsLeft * secPerBar);
+      this.transitionBarsLeft = Math.max(2, Math.ceil(3.8 / secPerBar));
+      const exhaleSec = Math.max(3.2, this.transitionBarsLeft * secPerBar);
       if (this.host.ready) {
-        this.host.prepareTransition(exhaleSec * 0.92);
+        this.host.prepareTransition(exhaleSec * 0.82, at);
       }
       if (this.onTransitionStart) {
         this.onTransitionStart(nextId, exhaleSec);
@@ -277,7 +282,7 @@
       return bank.length ? bank[Math.floor(Math.random() * bank.length)] : null;
     }
 
-    applyWorld(id, smoothBpm = true, refreshAudio = true, fromTransition = false) {
+    applyWorld(id, smoothBpm = true, refreshAudio = true, fromTransition = false, at = null) {
       const w = WORLDS[id];
       if (!w) return;
       this.worldId = id;
@@ -307,7 +312,7 @@
       if (refreshAudio) {
         const beatSec = 60 / this.targetBpm;
         if (fromTransition && this.host.finishTransition) {
-          this.host.finishTransition(w.rev, w.del, beatSec * 0.75, beatSec * 0.5);
+          this.host.finishTransition(w.rev, w.del, beatSec * 0.75, beatSec * 0.5, at);
         } else {
           this.host.setSpace(w.rev, w.del, beatSec * 0.75, beatSec * 0.5);
         }
@@ -315,16 +320,16 @@
       }
 
       // Always use curated Fall Into Time harmonic templates (never raw semitone Markov clashes)
-      this.rebuildProgression(false, fromTransition);
+      this.rebuildProgression(false, fromTransition, at);
       this.emitState();
     }
 
-    rebuildProgression(useMarkov = false, slowEntrance = false) {
+    rebuildProgression(useMarkov = false, slowEntrance = false, at = null) {
       this.prog = this.H.generateProgression(this.key, this.style, 4, useMarkov);
       this.chordIdx = 0;
       this.barInChord = 0;
       this.buildChordTones();
-      this.updatePadForChord(slowEntrance);
+      this.updatePadForChord(slowEntrance, at);
       this.emitState();
     }
 
@@ -354,16 +359,42 @@
       });
     }
 
-    updatePadForChord(slowEntrance = false) {
+    updatePadForChord(slowEntrance = false, at = null) {
       if (!this.playing || !this.host.ready) return;
       const w = WORLDS[this.worldId] || WORLDS.autechre;
       const node = this.prog[this.chordIdx];
       if (!node) return;
-      const ivs = (this.H.QUAL[node.ch.q] || this.H.QUAL.add9).iv;
-      const root = 48 + this.H.mod12(node.ch.r);
-      const pitches = [root, root + (ivs[1] || 7), root + (ivs[2] || 12)];
-      if (ivs[3] != null) pitches.push(root + ivs[3]);
-      this.host.setPadChord(pitches, slowEntrance ? w.padVel * 0.85 : w.padVel, slowEntrance);
+      const q = node.ch.q;
+      const ivs = (this.H.QUAL[q] || this.H.QUAL.add9).iv;
+
+      // Keep pad root centered in a warm cello/viola band (MIDI 45..56) so higher roots
+      // never leap an octave up into bright upper-mid sawtooth harshness!
+      const pc = this.H.mod12(node.ch.r);
+      const root = pc >= 9 ? 36 + pc : 48 + pc; // A2 (45)..Ab3 (56)
+
+      // Open, consonant voicing without minor-2nd sawtooth rubs (replaces cramped maj7 +11 rub with open 9th/10th)
+      let padIvs;
+      if (q === 'maj7' || q === 'maj9' || q === 'add9') padIvs = [0, 7, 14, 16];
+      else if (q === 'm7' || q === 'm9' || q === 'm11') padIvs = [0, 7, 10, 15];
+      else if (q === 'sus2') padIvs = [0, 7, 14];
+      else if (q === '7sus4' || q === '9sus4') padIvs = [0, 5, 7, 14];
+      else if (q === 'quartal') padIvs = [0, 5, 10, 14];
+      else padIvs = ivs.slice(0, 4);
+
+      // Fold upper voices cleanly into warm MIDI 45..64 while preserving >= 2 semitones spacing
+      const pitches = [];
+      for (let i = 0; i < padIvs.length; i++) {
+        let p = root + padIvs[i];
+        while (p > 64) p -= 12;
+        while (p < 45) p += 12;
+        if (pitches.every(existing => Math.abs(existing - p) >= 2 && (Math.abs(existing - p) % 12) !== 1 && (Math.abs(existing - p) % 12) !== 11)) {
+          pitches.push(p);
+        }
+      }
+      if (!pitches.length) pitches.push(root, root + 7);
+      pitches.sort((a, b) => a - b);
+
+      this.host.setPadChord(pitches, slowEntrance ? w.padVel * 0.85 : w.padVel, slowEntrance, at);
     }
 
     newState() {
@@ -512,7 +543,7 @@
           this.scheduleMainStep(this.nextStepA, durA);
           this.nextStepA += durA;
           this.stepCountA++;
-          this.advanceBarState();
+          this.advanceBarState(this.nextStepA);
         }
 
         let guardB = 0;
@@ -532,7 +563,7 @@
       }
     }
 
-    advanceBarState() {
+    advanceBarState(nextDownbeatAt = null) {
       if (Math.abs(this.targetBpm - this.bpm) > 0.25) {
         this.bpm += (this.targetBpm - this.bpm) * 0.04;
         if (Math.abs(this.targetBpm - this.bpm) <= 0.3) this.bpm = Math.round(this.targetBpm);
@@ -546,7 +577,7 @@
       const w = WORLDS[this.worldId] || WORLDS.autechre;
       if (this.locked) return;
 
-      // Handle smooth 1-2 bar velvet outro breath between songs
+      // Handle smooth velvet outro breath between songs
       if (this.inTransition) {
         this.transitionBarsLeft--;
         if (this.transitionBarsLeft <= 0) {
@@ -557,7 +588,7 @@
           const nextW = WORLDS[nextId] || WORLDS.melancholy;
           // Each song lasts a natural ~95 to 135 seconds (1.6 - 2.25 minutes)
           this.driftBars = this._barsForDuration(nextW.bpm, 95 + Math.random() * 40);
-          this.applyWorld(nextId, true, true, true);
+          this.applyWorld(nextId, true, true, true, nextDownbeatAt);
         }
         return;
       }
@@ -584,7 +615,7 @@
         this.barInChord = 0;
         this.chordIdx = (this.chordIdx + 1) % this.prog.length;
         this.buildChordTones();
-        this.updatePadForChord();
+        this.updatePadForChord(false, nextDownbeatAt);
         if (this.chordIdx === 0) {
           this.motif = RIBBON_MOTIFS[(RIBBON_MOTIFS.indexOf(this.motif) + 1) % RIBBON_MOTIFS.length];
           this.grooveIdx++;
@@ -602,7 +633,7 @@
 
       this.barInWorld++;
       if (this.drift && this.barInWorld >= this.driftBars) {
-        this.beginSongTransition();
+        this.beginSongTransition(null, nextDownbeatAt);
       }
     }
 

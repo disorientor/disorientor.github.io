@@ -219,7 +219,7 @@
 
   function generateProgression(key, styleId, bars = 4, useMarkov = false) {
     const st = STYLES[styleId] || STYLES.minimal;
-    if (!useMarkov && st.templates && st.templates.length && Math.random() < 0.85) {
+    if (!useMarkov && st.templates && st.templates.length) {
       const tpl = st.templates[Math.floor(Math.random() * st.templates.length)];
       return Array.from({ length: bars }, (_, i) => {
         const [off, q] = tpl[i % tpl.length];

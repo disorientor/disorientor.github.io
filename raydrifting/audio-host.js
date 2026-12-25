@@ -102,6 +102,7 @@
 
       this.tracks = TRACK_SPECS.map(t => ({ ...t, mute: false, solo: false, pulse: 0 }));
       this.padVoices = [];
+      this.activeSub = null;
 
       this.recording = false;
       this.recL = [];
@@ -347,33 +348,35 @@
     }
 
     // Smooth velvet outro breath before changing songs:
-    // Fades current pad with click-free exponential decay and dissolves old-key echo feedback
+    // Fades current pad & sub with click-free exponential decay and dissolves old-key echo/reverb
     // so there is NEVER a loud disharmonic hit or pitch-warped delay clash!
-    prepareTransition(fadeSec = 2.6) {
+    prepareTransition(fadeSec = 2.6, at = null) {
       if (!this.ctx) return;
-      const now = this.ctx.currentTime;
-      this.fadeOutPad(fadeSec);
-      if (this.delSend) this.delSend.gain.setTargetAtTime(0.0001, now, 0.35);
-      if (this.delFb)   this.delFb.gain.setTargetAtTime(0.12, now, 0.40);
+      const t0 = at != null ? this._safeTime(at) : this.ctx.currentTime;
+      this.fadeOutPad(Math.min(2.2, fadeSec), t0);
+      this.fadeOutSub(0.65, t0);
+      if (this.delSend) this.delSend.gain.setTargetAtTime(0.0001, t0, 0.35);
+      if (this.delFb)   this.delFb.gain.setTargetAtTime(0.10, t0, 0.38);
+      if (this.revSend) this.revSend.gain.setTargetAtTime(0.12, t0, 0.55);
     }
 
     // Silently set new delay times while send is dipped, then bloom space back open for new song
-    finishTransition(revWet, delWet, delSecL, delSecR) {
+    finishTransition(revWet, delWet, delSecL, delSecR, at = null) {
       if (revWet != null) this.reverbMix = Math.max(0, Math.min(1, revWet));
       if (delWet != null) this.delayMix = Math.max(0, Math.min(0.85, delWet));
       if (!this.ctx) return;
-      const now = this.ctx.currentTime;
+      const t0 = at != null ? this._safeTime(at) : this.ctx.currentTime;
       if (delSecL != null && this.delL) {
-        this.delL.delayTime.cancelScheduledValues(now);
-        this.delL.delayTime.setValueAtTime(Math.max(0.08, Math.min(1.6, delSecL)), now);
+        this.delL.delayTime.cancelScheduledValues(t0);
+        this.delL.delayTime.setValueAtTime(Math.max(0.08, Math.min(1.6, delSecL)), t0);
       }
       if (delSecR != null && this.delR) {
-        this.delR.delayTime.cancelScheduledValues(now);
-        this.delR.delayTime.setValueAtTime(Math.max(0.08, Math.min(1.6, delSecR)), now);
+        this.delR.delayTime.cancelScheduledValues(t0);
+        this.delR.delayTime.setValueAtTime(Math.max(0.08, Math.min(1.6, delSecR)), t0);
       }
-      if (this.delFb)   this.delFb.gain.setTargetAtTime(0.44, now + 0.15, 0.65);
-      if (this.delSend) this.delSend.gain.setTargetAtTime(this.delayMix * 0.42, now + 0.25, 0.90);
-      if (this.revSend) this.revSend.gain.setTargetAtTime(this.reverbMix * 0.56, now, 0.80);
+      if (this.delFb)   this.delFb.gain.setTargetAtTime(0.44, t0 + 0.20, 0.65);
+      if (this.delSend) this.delSend.gain.setTargetAtTime(this.delayMix * 0.42, t0 + 0.35, 0.90);
+      if (this.revSend) this.revSend.gain.setTargetAtTime(this.reverbMix * 0.56, t0 + 0.15, 0.85);
     }
 
     setTape(wow, chorus, tone) {
@@ -420,7 +423,7 @@
       }
     }
     setTrackSolo(trackId, solo) { if (this.tracks[trackId]) this.tracks[trackId].solo = Boolean(solo); }
-    stopAll() { this._noiseSlots = []; this.fadeOutPad(0.3); }
+    stopAll() { this._noiseSlots = []; this.fadeOutSub(0.25); this.fadeOutPad(0.3); }
 
     // =========================================================================
     // 1. MULTI-INSTRUMENT MELODIC ENGINE
@@ -647,13 +650,30 @@
       return this.playInstrument(trackId, midi, at, durSec, vel);
     }
 
+    fadeOutSub(sec = 0.22, at = null) {
+      if (!this.ctx || !this.activeSub) return;
+      const t0 = at != null ? this._safeTime(at) : this.ctx.currentTime;
+      const tau = Math.max(0.03, sec * 0.22);
+      const prev = this.activeSub;
+      this.activeSub = null;
+      try {
+        prev.gain.gain.cancelScheduledValues(t0);
+        prev.gain.gain.setTargetAtTime(0.0001, t0, tau);
+        prev.oscs.forEach(o => o.stop(t0 + sec + 0.12));
+      } catch {}
+    }
+
     // =========================================================================
-    // 2. WARM ANALOG SUB FLOOR (Deep-octave locked, smooth, subwoofer-balanced)
+    // 2. WARM ANALOG SUB FLOOR (Deep-octave locked, monophonic crossfade, smooth)
     // =========================================================================
     playSubBass(midi, at, durSec, vel = 0.80) {
       if (!this.ctx || !this.isAudible(3)) return;
       const ctx = this.ctx;
       const tr = this.tracks[3];
+      const t0 = this._safeTime(at);
+
+      // Gently release any previous overlapping sub voice so two roots never beat/clash!
+      this.fadeOutSub(0.18, t0);
 
       // Keep sub bass strictly inside deep warm sub range (MIDI 30..42, ~46Hz-92Hz)
       // so higher roots never jump up into jarring upper-bass chest resonance!
@@ -665,7 +685,7 @@
       // Smooth minimum sustain so bass notes never feel choppy or jarring
       const safeDur = Math.max(1.45, durSec);
       const rel = 0.75;
-      const stopAt = at + safeDur + rel + 0.08;
+      const stopAt = t0 + safeDur + rel + 0.08;
 
       // Perceived subwoofer weight compensation: attenuate upper-sub notes gently
       // so 80-92Hz sits at the exact same plush depth as 46-58Hz!
@@ -674,72 +694,75 @@
 
       const flt = ctx.createBiquadFilter();
       flt.type = 'lowpass';
-      flt.Q.setValueAtTime(0.7, at);
-      flt.frequency.setValueAtTime(Math.min(240, 195 * this.filterTone), at);
-      flt.frequency.exponentialRampToValueAtTime(105, at + Math.min(0.9, safeDur));
+      flt.Q.setValueAtTime(0.7, t0);
+      flt.frequency.setValueAtTime(Math.min(240, 195 * this.filterTone), t0);
+      flt.frequency.exponentialRampToValueAtTime(105, t0 + Math.min(0.9, safeDur));
 
       const env = ctx.createGain();
-      env.gain.setValueAtTime(0.0001, at);
-      env.gain.linearRampToValueAtTime(amp, at + 0.095); // Plush soft attack (zero thud!)
-      env.gain.exponentialRampToValueAtTime(Math.max(0.0008, amp * 0.78), at + safeDur);
-      env.gain.exponentialRampToValueAtTime(0.0001, at + safeDur + rel);
+      env.gain.setValueAtTime(0.0001, t0);
+      env.gain.linearRampToValueAtTime(amp, t0 + 0.095); // Plush soft attack (zero thud!)
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0008, amp * 0.78), t0 + safeDur);
+      env.gain.exponentialRampToValueAtTime(0.0001, t0 + safeDur + rel);
 
       const tri = ctx.createOscillator();
-      tri.type = 'triangle'; tri.frequency.setValueAtTime(hz, at);
+      tri.type = 'triangle'; tri.frequency.setValueAtTime(hz, t0);
       const tg = ctx.createGain(); tg.gain.value = 0.42;
 
       const sine = ctx.createOscillator();
-      sine.type = 'sine'; sine.frequency.setValueAtTime(hz, at);
+      sine.type = 'sine'; sine.frequency.setValueAtTime(hz, t0);
       const sg = ctx.createGain(); sg.gain.value = 0.92;
 
       tri.connect(tg); tg.connect(flt); flt.connect(env);
       sine.connect(sg); sg.connect(env);
       env.connect(this.subBus);
-      tri.start(at); sine.start(at);
+      tri.start(t0); sine.start(t0);
       tri.stop(stopAt); sine.stop(stopAt);
+      this.activeSub = { oscs: [tri, sine], gain: env };
       this.pulseTrack(3, vel);
     }
 
     // =========================================================================
     // 3. BREATHING ANALOG BRASS / STRING SWELL PAD
     // =========================================================================
-    fadeOutPad(sec = 2.6) {
+    fadeOutPad(sec = 0.95, at = null) {
       if (!this.ctx) return;
-      const now = this.ctx.currentTime;
-      const tau = Math.max(0.18, sec * 0.26);
+      const t0 = at != null ? this._safeTime(at) : this.ctx.currentTime;
+      const tau = Math.max(0.12, sec * 0.24);
       for (const v of this.padVoices) {
         try {
           // setTargetAtTime smoothly decays from the exact live gain without clicks or jumps!
-          v.gain.gain.cancelScheduledValues(now);
-          v.gain.gain.setTargetAtTime(0.0001, now, tau);
-          v.oscs.forEach(o => o.stop(now + sec + 0.35));
+          v.gain.gain.cancelScheduledValues(t0);
+          v.gain.gain.setTargetAtTime(0.0001, t0, tau);
+          v.oscs.forEach(o => o.stop(t0 + sec + 0.25));
         } catch {}
       }
       this.padVoices = [];
     }
 
-    setPadChord(pitches, vel = 0.70, slowEntrance = false) {
+    setPadChord(pitches, vel = 0.70, slowEntrance = false, at = null) {
       if (!this.ctx) return;
-      this.fadeOutPad(slowEntrance ? 3.4 : 2.8);
+      const t0 = at != null ? this._safeTime(at) : this.ctx.currentTime;
+      // Clear the previous chord briskly before the new chord blooms in so two chords never clash!
+      this.fadeOutPad(slowEntrance ? 1.6 : 0.85, t0);
       if (!this.isAudible(4) || !pitches || !pitches.length) return;
       const ctx = this.ctx;
       const tr = this.tracks[4];
       const pm = PAD_MODES[tr.mode] || PAD_MODES.warm_brass;
-      const now = ctx.currentTime;
+      const tStart = t0 + (slowEntrance ? 0.55 : 0.28);
       const att = slowEntrance ? Math.max(3.8, pm.att * 1.65) : Math.max(2.6, pm.att * 1.15);
 
       const flt = ctx.createBiquadFilter();
       flt.type = 'lowpass';
-      flt.Q.setValueAtTime(Math.min(1.2, pm.q), now);
+      flt.Q.setValueAtTime(Math.min(1.2, pm.q), tStart);
       // Keep pad warm, dark, and velvety underneath the mix (never barges in as bright reverbed keys!)
       const baseCut = this._safeHz(Math.max(260, Math.min(720, pm.cut * 0.78 * this.filterTone)));
-      flt.frequency.setValueAtTime(this._safeHz(baseCut * 0.45), now);
-      flt.frequency.setTargetAtTime(baseCut, now, att * 0.95);
+      flt.frequency.setValueAtTime(this._safeHz(baseCut * 0.45), tStart);
+      flt.frequency.setTargetAtTime(baseCut, tStart, att * 0.95);
 
       const g = ctx.createGain();
       const target = this._safeGain((vel * tr.gain * 0.088) / Math.sqrt(pitches.length));
-      g.gain.setValueAtTime(0.0001, now);
-      g.gain.setTargetAtTime(target, now + (slowEntrance ? 0.25 : 0.05), att * 0.65);
+      g.gain.setValueAtTime(0.0001, tStart);
+      g.gain.setTargetAtTime(target, tStart + 0.04, att * 0.65);
 
       flt.connect(g); g.connect(this.synthBus);
 
@@ -749,9 +772,9 @@
         [-0.5, 0.5].forEach(side => {
           const o = ctx.createOscillator();
           o.type = pm.osc;
-          o.frequency.setValueAtTime(hz, now);
-          o.detune.setValueAtTime(side * pm.detune + (idx - 1) * 3.0, now);
-          o.connect(flt); o.start(now); oscs.push(o);
+          o.frequency.setValueAtTime(hz, tStart);
+          o.detune.setValueAtTime(side * pm.detune + (idx - 1) * 3.0, tStart);
+          o.connect(flt); o.start(tStart); oscs.push(o);
         });
       });
 
